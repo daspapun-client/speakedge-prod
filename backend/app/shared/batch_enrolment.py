@@ -46,11 +46,26 @@ async def sessions(series_id: str) -> list[Batch]:
     return sorted(rows, key=session_date)
 
 
+def is_current(batch: Batch) -> bool:
+    """True while a batch still has a class today or later (or is unscheduled).
+
+    A seat on a sitting that has already happened is attendance history, not an
+    enrolment: once a student's cycle runs out, those past seats must neither
+    keep the course marked "joined" nor eat the plan's batch allowance — that
+    left lapsed students unable to rejoin their course or join any other.
+    """
+    dates = [batch.date] if batch.date else list(batch.class_dates or [])
+    return not dates or max(dates) >= _today()
+
+
 def series_status(rows: list[Batch], student_id: str) -> str:
-    """The student's standing in the course as a whole, not in one sitting."""
-    if any(student_id in b.student_ids for b in rows):
+    """The student's standing in the course as a whole, not in one sitting.
+
+    Only sittings still to come count (see :func:`is_current`)."""
+    live = [b for b in rows if is_current(b)]
+    if any(student_id in b.student_ids for b in live):
         return "member"
-    if any(student_id in b.pending_ids for b in rows):
+    if any(student_id in b.pending_ids for b in live):
         return "pending"
     return "none"
 

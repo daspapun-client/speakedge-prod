@@ -269,3 +269,43 @@ async def test_the_teacher_roster_shows_the_cycle_not_one_sitting(client):
     for b in seated:  # …and each row names them all, so the teacher sees the cycle
         s = [x for x in b["students"] if x["student_id"] == STUDENT][0]
         assert len(s["session_dates"]) == 4
+
+
+async def test_a_lapsed_cycle_frees_the_slot_and_the_student_can_leave(client):
+    """Reported bug: a student whose four classes had all passed was still
+    'enrolled' — the course vanished from browse, nothing upcoming could be
+    entered, and the plan allowance stayed full with no way to leave."""
+    student = await _student_headers(client)
+    series_id, _ = await _weekly_course(weeks=4)
+    past_series, _ = await _weekly_course(weeks=0)
+    today = datetime.now(enrol.IST).date()
+    teacher = await Teacher.find_one(Teacher.teacher_id == "TCH-26-AAA111")
+    for i in range(1, 5):  # a cycle that finished last month
+        await Batch(series_id=past_series, teacher_id=str(teacher.id), title="Old Course",
+                    date=(today - timedelta(weeks=i)).isoformat(),
+                    student_ids=[STUDENT]).insert()
+
+    r = await client.get("/api/v1/teacher/browse-batches", headers=student)
+    data = r.json()["data"]
+    assert data["batches_used"] == 0 and data["can_join"] is True
+    old = [b for b in data["batches"] if b["series_id"] == past_series]
+    assert {b["series_status"] for b in old} == {"none"}
+    assert {b["status"] for b in old} == {"member"}  # history kept per sitting
+
+    # A current enrolment counts, and can be left to free the slot.
+    seat = (await enrol.sessions(series_id))[0]
+    await enrol.top_up(series_id, STUDENT)
+    r = await client.get("/api/v1/teacher/browse-batches", headers=student)
+    assert r.json()["data"]["batches_used"] == 1
+
+    r = await client.post(f"/api/v1/teacher/batches/{seat.id}/leave", headers=student)
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["sessions"] == 4
+    assert await _seats(STUDENT, series_id) == []
+    # Past sittings keep the roster they were taught with.
+    assert len(await _seats(STUDENT, past_series)) == 4
+    r = await client.get("/api/v1/teacher/browse-batches", headers=student)
+    assert r.json()["data"]["batches_used"] == 0
+
+    r = await client.post(f"/api/v1/teacher/batches/{seat.id}/leave", headers=student)
+    assert r.status_code == 404

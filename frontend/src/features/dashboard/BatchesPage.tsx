@@ -682,6 +682,28 @@ function BatchCard({ b, atCap, capNote, onJoin, joining, onWithdraw, withdrawing
   );
 }
 
+/** One per course (on its first upcoming sitting): leaving releases every
+ *  upcoming class of that course and frees the plan slot for another batch. */
+function LeaveCourseBar({ b, onLeave, leaving }: { b: Batch; onLeave: (id: string) => void; leaving: boolean }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm">
+      <span className="min-w-0 text-slate-600">
+        Want a different slot? Leave <span className="font-semibold text-slate-800">{b.series_title || b.title}</span> to join another batch.
+      </span>
+      <button
+        type="button"
+        className="btn-ghost shrink-0 py-1.5 text-sm text-red-600"
+        disabled={leaving}
+        onClick={() => {
+          if (window.confirm(`Leave "${b.series_title || b.title}"? Your upcoming classes in this batch will be released.`)) onLeave(b.id);
+        }}
+      >
+        {leaving ? 'Leaving…' : 'Leave batch'}
+      </button>
+    </div>
+  );
+}
+
 function filterLabel(f: BatchFilter, count?: number, mobile = false) {
   if (count == null) return f === 'all' ? 'All' : STATUS_LABEL[f];
   const n = count === 1 ? '1 class' : `${count} classes`;
@@ -715,6 +737,12 @@ export function BatchesPage() {
   const withdraw = useMutation({
     mutationFn: (id: string) => unwrap(api.post(`/teacher/batches/${id}/withdraw-join`)),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['browse-batches'] }),
+  });
+
+  const leave = useMutation({
+    mutationFn: (id: string) => unwrap(api.post(`/teacher/batches/${id}/leave`)),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['browse-batches'] }),
+    onError: (e: Error) => alert(e.message),
   });
 
   const batches = data?.batches ?? [];
@@ -763,6 +791,13 @@ export function BatchesPage() {
 
   const enrolledActive = useMemo(() => enrolled.filter((b) => batchPeriod(b) !== 'past'), [enrolled]);
   const enrolledPast = useMemo(() => enrolled.filter((b) => batchPeriod(b) === 'past'), [enrolled]);
+  // The sitting that carries each course's Leave button — its first upcoming one.
+  const leaveIds = useMemo(() => {
+    const seen = new Map<string, string>();
+    [...enrolledActive].sort((a, b) => batchSortDate(a).localeCompare(batchSortDate(b)))
+      .forEach((b) => { if (!seen.has(courseKey(b))) seen.set(courseKey(b), b.id); });
+    return new Set(seen.values());
+  }, [enrolledActive]);
 
   const upcomingBrowsable = useMemo(
     () => browsable.filter((b) => isBatchBrowsable(b)),
@@ -1007,7 +1042,8 @@ export function BatchesPage() {
                         </div>
                       )}
                       {expanded && (
-                        <div className="border-t border-slate-100 px-3 pb-3 pt-1">
+                        <div className="space-y-2 border-t border-slate-100 px-3 pb-3 pt-1">
+                          {leaveIds.has(b.id) && <LeaveCourseBar b={b} onLeave={leave.mutate} leaving={leave.isPending} />}
                           <StudentEnrolledBatchCard batch={b} />
                         </div>
                       )}
@@ -1197,7 +1233,10 @@ export function BatchesPage() {
           </div>
           <div className="space-y-6">
             {enrolledActive.map((b) => (
-              <StudentEnrolledBatchCard key={b.id} batch={b} />
+              <div key={b.id} className="space-y-2">
+                {leaveIds.has(b.id) && <LeaveCourseBar b={b} onLeave={leave.mutate} leaving={leave.isPending} />}
+                <StudentEnrolledBatchCard batch={b} />
+              </div>
             ))}
           </div>
         </section>

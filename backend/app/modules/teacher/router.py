@@ -993,11 +993,13 @@ async def _batch_allowance(student_id: str) -> tuple[int, int, bool]:
     limit = plan.classes_per_week if plan else 1
     # A course counts once even if the student joined several of its sessions:
     # count distinct series (sub-batches without a series fall back to their id).
+    # Only sittings still to come count: a finished cycle's past seats are
+    # history, and counting them locked a lapsed student out of every batch.
     joined = await Batch.find({
         "is_archived": False,
         "$or": [{"student_ids": student_id}, {"pending_ids": student_id}],
     }).to_list()
-    used = len({b.series_id or str(b.id) for b in joined})
+    used = len({b.series_id or str(b.id) for b in joined if enrol.is_current(b)})
     return used, limit, True
 
 
@@ -1077,6 +1079,40 @@ async def withdraw_join(batch_id: str, user: CurrentUser = Depends(require_unloc
                         f"A student withdrew their request to join \"{batch.title}\".",
                         "info", include_students=False)
     return ok(message="Join request withdrawn.")
+
+
+@router.post("/batches/{batch_id}/leave")
+async def leave_batch(batch_id: str, user: CurrentUser = Depends(require_unlocked_teacher_student)):
+    """Student leaves a teacher-led course to free their plan slot for another.
+
+    For a course this takes the student off every *upcoming* sitting (and any
+    pending request) — the same cut admin's remove-student makes; past sittings
+    keep the roster they were taught with, so attendance history is intact."""
+    batch = await Batch.get(batch_id)
+    if not batch or batch.is_archived:
+        raise NotFoundError("Batch not found")
+    if batch.series_id:
+        left = await enrol.remove(batch.series_id, user.subject)
+    elif enrol.is_current(batch) and (user.subject in batch.student_ids
+                                      or user.subject in batch.pending_ids):
+        for ids in (batch.student_ids, batch.pending_ids):
+            if user.subject in ids:
+                ids.remove(user.subject)
+        batch.touch()
+        await batch.save()
+        left = [batch]
+    else:
+        left = []
+    if not left:
+        raise NotFoundError("You have no upcoming classes in this batch to leave")
+    await _log_batch(user, "batch.leave", batch_id, student_id=user.subject,
+                     series_id=batch.series_id, sessions=len(left))
+    await _notify_batch(batch, "Student Left Batch",
+                        f"A student left \"{batch.title}\" "
+                        f"({len(left)} upcoming class(es) released).",
+                        "info", include_students=False)
+    return ok({"sessions": len(left)},
+              "You have left this batch. You can now join another one.")
 
 
 @router.post("/batches/{batch_id}/approve-join")
