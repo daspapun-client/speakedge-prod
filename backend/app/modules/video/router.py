@@ -30,7 +30,7 @@ async def _validate_plans(plans: list[str]) -> None:
     """Reject a membership mapping that points at a plan that doesn't exist."""
     if not plans:
         return
-    known = {p.plan for p in await PlanConfig.find_all().to_list()}
+    known = {p.plan for p in await PlanConfig.find(PlanConfig.is_archived == False).to_list()}  # noqa: E712
     if not known:
         return  # fresh DB with no catalogue yet — nothing to validate against
     unknown = [p for p in plans if p not in known]

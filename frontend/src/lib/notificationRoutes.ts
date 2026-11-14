@@ -15,6 +15,7 @@ export function notificationHref(n: NotificationLike, role: Role | null = 'stude
     // Attendance-confirmation events have their own monitoring screen.
     if (t.includes('confirm your attendance') || t.includes('class cancelled'))
       return '/admin/attendance';
+    if (t.includes('batch join')) return '/admin/batches#join-requests';
     if (t.includes('batch')) return '/admin/batches';
     if (
       t.includes('teacher') ||

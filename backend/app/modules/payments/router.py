@@ -102,8 +102,11 @@ class PlanCreate(BaseModel):
 
 @router.post("/plans")
 async def create_plan(body: PlanCreate, admin: CurrentUser = Depends(require_admin)):
-    if await PlanConfig.find_one(PlanConfig.plan == body.plan):
+    existing = await PlanConfig.find_one(PlanConfig.plan == body.plan)
+    if existing and not existing.is_archived:
         raise ValidationAppError("A plan with this key already exists")
+    if existing:  # a deleted plan's tombstone — the key is being reused
+        await existing.delete()
     cfg = PlanConfig(**body.model_dump())
     await cfg.insert()
     await log_activity(admin.subject, "payment.plan_create", role=admin.role.value,
@@ -147,10 +150,14 @@ async def update_plan(plan: str, body: PlanUpdate,
 
 @router.delete("/plans/{plan}")
 async def delete_plan(plan: str, admin: CurrentUser = Depends(require_admin)):
-    """Hard delete — plans are config, not audited records, so the key is reusable.
-    ponytail: no archive; existing Subscriptions keep their plan string regardless."""
+    """Archive, never hard-delete: the archived row is the tombstone that stops
+    seed_plan_configs from re-inserting a default plan (Basic English Course,
+    Tribe…) on the next read. It is kept out of the 60-day purge for the same
+    reason. Re-creating the key via POST /plans replaces the tombstone."""
     cfg = await service.get_plan_config(plan)
-    await cfg.delete()
+    cfg.archive(admin.subject, "Deleted from Subscription Plans")
+    cfg.auto_delete_at = None
+    await cfg.save()
     await log_activity(admin.subject, "payment.plan_delete", role=admin.role.value,
                        target_id=plan)
     return ok(message="Plan deleted")

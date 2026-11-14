@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import {
   UserPlus, Users, MessageCircle, AlertTriangle, Plus, Search,
   Sparkles, Compass, Heart, Loader2, Clock, Pencil, ArrowRight,
-  ClipboardCheck, Star, Ban, UserMinus, ChevronDown, Lock, Video, type LucideIcon,
+  ClipboardCheck, Star, Ban, UserMinus, ChevronDown, Lock, Video, Link2, type LucideIcon,
 } from 'lucide-react';
 import { api, unwrap } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -422,6 +422,17 @@ function GroupCard({
   const barColor = full ? 'bg-slate-400' : joined ? 'bg-emerald-500' : 'bg-brand';
 
   const isOwner = joined && t.owner_student_id === subject;
+  const qc = useQueryClient();
+  const [showMeeting, setShowMeeting] = useState(false);
+  const shareLink = useMutation({
+    mutationFn: (url: string) =>
+      unwrap(api.post(`/community/teams/${t.id}/meeting-link`, { meeting_url: url })),
+    onSuccess: () => {
+      setShowMeeting(false);
+      qc.invalidateQueries({ queryKey: ['teams'] });
+    },
+    onError: (e: Error) => window.alert(e.message),
+  });
   const status = joined
     ? isOwner
       ? { label: 'Owner', cls: 'bg-brand-gold/95 text-white' }
@@ -499,21 +510,39 @@ function GroupCard({
         </div>
 
         {joined && (
-          t.meeting_url ? (
-            <a
-              href={t.meeting_url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 hover:shadow-md"
+          <div className="flex gap-2">
+            {t.meeting_url ? (
+              <a
+                href={t.meeting_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 hover:shadow-md"
+              >
+                <Video size={15} className="shrink-0" />
+                Join class
+              </a>
+            ) : (
+              <p className="flex flex-1 items-center justify-center rounded-xl bg-slate-50 px-3 py-2 text-center text-xs font-medium text-slate-400 ring-1 ring-slate-200/60">
+                Meeting link not shared yet
+              </p>
+            )}
+            <button
+              type="button"
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-200/80 bg-white px-3 py-2 text-xs font-semibold text-brand transition hover:border-brand/30 hover:shadow-sm"
+              onClick={() => setShowMeeting(true)}
             >
-              <Video size={15} className="shrink-0" />
-              Join class
-            </a>
-          ) : (
-            <p className="rounded-xl bg-slate-50 px-3 py-2 text-center text-xs font-medium text-slate-400 ring-1 ring-slate-200/60">
-              Meeting link not shared yet
-            </p>
-          )
+              <Link2 size={14} className="shrink-0" />
+              {t.meeting_url ? 'Update link' : 'Share link'}
+            </button>
+          </div>
+        )}
+        {showMeeting && (
+          <MeetingLinkModal
+            current={t.meeting_url ?? ''}
+            pending={shareLink.isPending}
+            onClose={() => setShowMeeting(false)}
+            onSave={(url) => shareLink.mutate(url)}
+          />
         )}
 
         <div className="grid grid-cols-2 gap-2">
@@ -1114,5 +1143,49 @@ export function CommunityPage() {
         </Modal>
       )}
     </div>
+  );
+}
+
+
+/** Paste the Google Meet room this community class is conducted in. */
+export function MeetingLinkModal({ current, pending, onClose, onSave }: {
+  current: string;
+  pending: boolean;
+  onClose: () => void;
+  onSave: (url: string) => void;
+}) {
+  const [url, setUrl] = useState(current);
+  const trimmed = url.trim();
+  const valid = !trimmed || /^https?:\/\//.test(trimmed);
+
+  return (
+    <Modal onClose={onClose}>
+      <h3 className="text-lg font-bold text-slate-800">Meeting link</h3>
+      <p className="mt-1 text-sm text-slate-500">
+        Where this class is conducted. Any member of the class can share it. Everyone in the class gets a Join button and a notification once it is set.
+      </p>
+      <label className="label mt-4 block">Google Meet link</label>
+      <input
+        className="input"
+        placeholder="https://meet.google.com/…"
+        value={url}
+        autoFocus
+        onChange={(e) => setUrl(e.target.value)}
+      />
+      {!valid && <p className="mt-1 text-xs text-red-600">Link must start with http:// or https://</p>}
+      <p className="mt-1 text-xs text-slate-400">Leave it blank to remove the current link.</p>
+      <div className="mt-5 flex justify-end gap-2">
+        <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+        <button
+          type="button"
+          className="btn-primary inline-flex items-center gap-1.5"
+          disabled={!valid || pending}
+          onClick={() => onSave(trimmed)}
+        >
+          {pending ? <Loader2 size={16} className="animate-spin" /> : <Video size={16} />}
+          {trimmed ? 'Save link' : 'Remove link'}
+        </button>
+      </div>
+    </Modal>
   );
 }

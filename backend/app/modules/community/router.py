@@ -124,9 +124,13 @@ def _team_json(team: SpeakingTeam, *, meeting: bool = False) -> dict:
     return data
 
 
-def _manages_team(team: SpeakingTeam, user: CurrentUser) -> bool:
-    """Who conducts the class: the admin, or the member who owns it."""
-    return bool(user.is_admin or (team.owner_student_id and team.owner_student_id == user.subject))
+def _can_share_meeting(team: SpeakingTeam, user: CurrentUser) -> bool:
+    """Who may post the class's meeting link: the admin, or anyone attending it.
+
+    Not just the owner — most classes are created by admin and have no student
+    owner, and whoever opens the Google Meet room on the day has to be able to
+    share it with the rest of the group."""
+    return bool(user.is_admin or user.subject in team.member_ids)
 
 
 # --------------------------------------------------------------------------
@@ -1219,8 +1223,8 @@ async def admin_unsuspend_team(team_id: str, admin: CurrentUser = Depends(requir
 
 # --------------------------------------------------------------------------
 # Meeting room — a community class is conducted on a video link exactly like a
-# teacher-led batch, so it carries one too. Set by admin or by the member who
-# owns (and runs) the class; published to that class's members and nobody else.
+# teacher-led batch, so it carries one too. Set by admin or by any member of the
+# class; published to that class's members and nobody else.
 # --------------------------------------------------------------------------
 class MeetingLink(BaseModel):
     meeting_url: str | None = None  # null / blank clears it
@@ -1229,10 +1233,10 @@ class MeetingLink(BaseModel):
 @router.post("/teams/{team_id}/meeting-link")
 async def set_team_meeting_link(team_id: str, body: MeetingLink,
                                 user: CurrentUser = Depends(get_current_user)):
-    """Admin **or** the class owner adds/updates the class's Google Meet link.
+    """Admin **or** any member of the class adds/updates its Google Meet link.
 
     Deliberately an inline ``is_admin`` check rather than a portal guard: this
-    one endpoint serves the admin console and the owner's own class page."""
+    one endpoint serves the admin console and the members' class page."""
     team = await SpeakingTeam.get(team_id)
     if not team or team.is_archived:
         raise NotFoundError("Community class not found")
@@ -1241,8 +1245,8 @@ async def set_team_meeting_link(team_id: str, body: MeetingLink,
             raise ForbiddenError("Requires student or admin role")
         if await _community_locked(user.subject):
             raise ForbiddenError("Your community access is locked")
-    if not _manages_team(team, user):
-        raise ForbiddenError("Only the class owner or an admin can set the meeting link")
+    if not _can_share_meeting(team, user):
+        raise ForbiddenError("Only members of this class can share its meeting link")
     team.meeting_url = clean_meeting_url(body.meeting_url)
     team.touch()
     await team.save()

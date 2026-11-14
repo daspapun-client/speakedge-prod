@@ -151,8 +151,8 @@ async def seed_plan_configs() -> None:
     """Seed spec defaults per plan key: missing keys are inserted, and rows left
     behind by an older PLAN_SPEC_VERSION have their spec-owned fields refreshed
     once so a live catalogue follows a spec revision. Admin edits made after
-    that stick until the next version bump. (Admin-deleted default keys may
-    reappear — acceptable for a catalogue overhaul.)"""
+    that stick until the next version bump. An admin-deleted plan is an
+    archived row, so its key is "existing" here and is never re-inserted."""
     existing = {c.plan: c for c in await PlanConfig.find({}).to_list()}
     for plan, meta in PLAN_DEFAULTS.items():
         fields = _spec_fields(meta)
@@ -522,7 +522,7 @@ async def cancel_plan_change(student_id: str) -> dict:
 
 async def get_plan_config(plan: str) -> PlanConfig:
     await seed_plan_configs()
-    cfg = await PlanConfig.find_one(PlanConfig.plan == plan)
+    cfg = await PlanConfig.find_one(PlanConfig.plan == plan, PlanConfig.is_archived == False)  # noqa: E712
     if not cfg:
         raise NotFoundError("Plan not configured")
     return cfg
@@ -530,7 +530,7 @@ async def get_plan_config(plan: str) -> PlanConfig:
 
 async def list_plan_configs(include_disabled: bool = False) -> list[PlanConfig]:
     await seed_plan_configs()
-    query = {} if include_disabled else {"enabled": True}
+    query = {"is_archived": False} if include_disabled else {"enabled": True, "is_archived": False}
     return await PlanConfig.find(query).to_list()
 
 

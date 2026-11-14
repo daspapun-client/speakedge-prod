@@ -1,12 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Calendar, Clock, Layers, Pencil, Radio, Trash2, UserPlus, Users, Video, Eye } from 'lucide-react';
-import { Link } from 'react-router-dom';
-import { useMemo, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
 import { api, unwrap } from '@/lib/api';
 import { isInSlot, isSlotEnded, isSlotUpcoming, nowHmIST, parseApiDate, todayIsoIST } from '@/lib/datetime';
 import { Column, DataTable, Modal, PageHeader, StatCard, StudentAvatar, TeacherOption, TeacherSelect, RowAction, RowActions } from './_shared';
 import { BatchScheduleCalendar } from '@/features/batch/shared';
-import { batchMeta, batchTime, adminBatchDetailsPath, type AdminListBatch, type BatchSession } from './batchSchedulePanel';
+import { JoinRequestsPanel, batchMeta, batchTime, adminBatchDetailsPath, type AdminListBatch, type BatchSession } from './batchSchedulePanel';
 
 interface Batch extends AdminListBatch {
   schedule?: string | null;
@@ -200,6 +200,14 @@ export function AdminBatches() {
   });
   const teachers = teacherData?.items ?? [];
 
+  // `/admin/batches#join-requests` (the join-request notification) lands on the panel.
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash === '#join-requests' && data) {
+      document.getElementById('join-requests')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [hash, data]);
+
   const stats = useMemo(() => {
     const rows = data ?? [];
     let classesTotal = 0;
@@ -384,7 +392,11 @@ export function AdminBatches() {
             <div className="flex flex-wrap items-center gap-2">
               <Link to={adminBatchDetailsPath(b)} className="font-semibold text-brand hover:underline">{b.title}</Link>
               <span className="badge bg-brand/10 text-brand">{meta.total} class{meta.total === 1 ? '' : 'es'}</span>
-              {(b.pending?.length ?? 0) > 0 && <span className="badge bg-amber-100 text-amber-800">{b.pending!.length} requests</span>}
+              {(b.pending?.length ?? 0) > 0 && (
+                <Link to={adminBatchDetailsPath(b)} title="Review join requests" className="badge bg-amber-100 text-amber-800 hover:bg-amber-200">
+                  {b.pending!.length} request{b.pending!.length === 1 ? '' : 's'}
+                </Link>
+              )}
             </div>
             <p className="mt-1 text-[11px] text-slate-400">{meta.done} of {meta.total} classes completed</p>
             <Link to={adminBatchDetailsPath(b)} className="mt-1 inline-block text-[11px] font-medium text-brand hover:underline" onClick={(e) => e.stopPropagation()}>
@@ -488,7 +500,21 @@ export function AdminBatches() {
           <StatCard label="Courses" value={stats.courses} hint={`${stats.classesTotal} total classes`} />
           <StatCard label="Classes completed" value={`${stats.classesDone}/${stats.classesTotal}`} hint="Attendance submitted" />
           <StatCard label="Live now" value={stats.live} hint="Meet links active" />
-          <StatCard label="Join requests" value={stats.pendingRequests} hint={`${stats.members} enrolled members`} icon={UserPlus} />
+          {stats.pendingRequests > 0 ? (
+            <button type="button" className="block rounded-2xl text-left transition hover:-translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/30"
+              title="Go to pending join requests"
+              onClick={() => document.getElementById('join-requests')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+              <StatCard label="Join requests" value={stats.pendingRequests} hint="Click to review and approve" icon={UserPlus} />
+            </button>
+          ) : (
+            <StatCard label="Join requests" value={0} hint={`${stats.members} enrolled members`} icon={UserPlus} />
+          )}
+        </div>
+      )}
+
+      {(data?.length ?? 0) > 0 && (
+        <div className="mt-4">
+          <JoinRequestsPanel id="join-requests" courses={data ?? []} showCourse />
         </div>
       )}
 

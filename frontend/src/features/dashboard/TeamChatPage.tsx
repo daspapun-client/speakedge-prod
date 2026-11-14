@@ -7,7 +7,7 @@ import { useAuth } from '@/lib/auth';
 import { Modal } from '@/features/admin/_shared';
 import { MemberList, type MemberCard } from '@/features/dashboard/MemberList';
 import { CommunityBannerDisplay, bannerFallback } from '@/features/dashboard/CommunityBanner';
-import { CommunityFormModal } from '@/features/dashboard/CommunityPage';
+import { CommunityFormModal, MeetingLinkModal } from '@/features/dashboard/CommunityPage';
 import { useTeamChat, type ChatMessage } from '@/features/dashboard/useTeamChat';
 import { fmtTime, parseApiDate } from '@/lib/datetime';
 
@@ -572,7 +572,9 @@ export function TeamChatPage() {
   // meeting link and deletion hang off this, so they cannot drift apart.
   const managesClass = isOwner || (adminView && isAdmin());
   const canDelete = managesClass;
-  const canSetMeeting = managesClass;
+  // Any member may share the room — most classes are admin-created with no
+  // student owner, and whoever opens the Meet on the day has to post it.
+  const canSetMeeting = managesClass || (!adminView && team.member_ids.includes(subject ?? ''));
   const canRemoveMembers = adminView && isAdmin();
 
   const handleRemoveMember = (m: MemberCard) => {
@@ -938,49 +940,5 @@ export function TeamChatPage() {
         </Modal>
       )}
     </div>
-  );
-}
-
-
-/** Paste the Google Meet room this community class is conducted in. */
-function MeetingLinkModal({ current, pending, onClose, onSave }: {
-  current: string;
-  pending: boolean;
-  onClose: () => void;
-  onSave: (url: string) => void;
-}) {
-  const [url, setUrl] = useState(current);
-  const trimmed = url.trim();
-  const valid = !trimmed || /^https?:\/\//.test(trimmed);
-
-  return (
-    <Modal onClose={onClose}>
-      <h3 className="text-lg font-bold text-slate-800">Meeting link</h3>
-      <p className="mt-1 text-sm text-slate-500">
-        Where this class is conducted. Every member gets a Join button and a notification once it is set.
-      </p>
-      <label className="label mt-4 block">Google Meet link</label>
-      <input
-        className="input"
-        placeholder="https://meet.google.com/…"
-        value={url}
-        autoFocus
-        onChange={(e) => setUrl(e.target.value)}
-      />
-      {!valid && <p className="mt-1 text-xs text-red-600">Link must start with http:// or https://</p>}
-      <p className="mt-1 text-xs text-slate-400">Leave it blank to remove the current link.</p>
-      <div className="mt-5 flex justify-end gap-2">
-        <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
-        <button
-          type="button"
-          className="btn-primary inline-flex items-center gap-1.5"
-          disabled={!valid || pending}
-          onClick={() => onSave(trimmed)}
-        >
-          {pending ? <Loader2 size={16} className="animate-spin" /> : <Video size={16} />}
-          {trimmed ? 'Save link' : 'Remove link'}
-        </button>
-      </div>
-    </Modal>
   );
 }

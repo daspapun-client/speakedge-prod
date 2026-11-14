@@ -68,6 +68,7 @@ async def join_orientation(body: JoinBody, user: CurrentUser = Depends(require_s
         student.orientation_status = "in_progress"
     student.touch()
     await student.save()
+    await service.notify_teacher_of_booking(batch, student)
     return ok(await service.get_student_view(student), "You've joined the orientation class")
 
 
@@ -469,15 +470,32 @@ async def _own_teacher(user: CurrentUser) -> Teacher:
 
 @router.get("/teacher/batches")
 async def teacher_batches(user: CurrentUser = Depends(require_role(Role.teacher))):
+    """The teacher's sessions, upcoming first (soonest at the top), then past
+    ones (latest first). A past session is kept only while it still has
+    students on it — that is where the teacher marks attendance complete; an
+    empty one that came and went is noise. Ordering by ``created_at`` used to
+    interleave past and future dates, because a weekly rule generates eight
+    sessions in one go."""
     t = await _own_teacher(user)
     batches = await OrientationBatch.find(
         OrientationBatch.teacher_id == str(t.id),
         OrientationBatch.is_archived == False,  # noqa: E712
-    ).sort(-OrientationBatch.created_at).to_list()
-    out = []
+    ).to_list()
+    upcoming, past = [], []
     for b in batches:
+        if service.has_ended(b):
+            if b.student_ids:
+                past.append(b)
+        else:
+            upcoming.append(b)
+    far = datetime.max
+    upcoming.sort(key=lambda b: service.to_naive_utc(b.scheduled_at) or far)
+    past.sort(key=lambda b: service.to_naive_utc(b.scheduled_at), reverse=True)
+    out = []
+    for b, is_past in [(b, False) for b in upcoming] + [(b, True) for b in past]:
         summary = await _batch_summary(b)
         summary["roster"] = await service.roster_for(b)
+        summary["is_past"] = is_past
         out.append(summary)
     return ok(out)
 

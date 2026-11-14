@@ -90,6 +90,30 @@ async def test_short_course_runs_on_its_own_day_counts(client):
     assert r.status_code == 422
 
 
+async def test_deleted_default_plan_stays_deleted(client):
+    """Deleting a seeded plan (e.g. Basic English Course) used to be undone by
+    the very next read, which re-seeded every missing PLAN_DEFAULTS key."""
+    admin_headers = await _admin_headers(client)
+    key = "Basic English Course"
+
+    r = await client.delete(f"/api/v1/payments/plans/{key}", headers=admin_headers)
+    assert r.status_code == 200, r.text
+
+    for _ in range(2):  # every read re-runs the seeder
+        r = await client.get("/api/v1/payments/plans?all=true", headers=admin_headers)
+        assert key not in {p["plan"] for p in r.json()["data"]}
+    r = await client.put(f"/api/v1/payments/plans/{key}", json={"amount": 1},
+                         headers=admin_headers)
+    assert r.status_code == 404
+
+    # The key is reusable: re-creating it brings the plan back.
+    body = {"plan": key, "label": "Basic English Course", "amount": 199900}
+    r = await client.post("/api/v1/payments/plans", json=body, headers=admin_headers)
+    assert r.status_code == 200, r.text
+    r = await client.get("/api/v1/payments/plans?all=true", headers=admin_headers)
+    assert key in {p["plan"] for p in r.json()["data"]}
+
+
 async def test_rows_stored_in_years_read_back_as_days(client):
     from app.db.models import PlanConfig
 

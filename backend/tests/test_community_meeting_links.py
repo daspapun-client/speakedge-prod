@@ -1,8 +1,8 @@
 """Meeting rooms for the community side of the product.
 
 Two things here are conducted on a video link, exactly as a teacher-led batch
-is: a **community class** (``SpeakingTeam.meeting_url``, set by admin or by the
-member who owns and runs the class) and a member's own **1:1 practice room** for
+is: a **community class** (``SpeakingTeam.meeting_url``, set by admin or by any
+member of the class) and a member's own **1:1 practice room** for
 speaking partners (``CommunityProfile.meeting_url``).
 
 The interesting part is not that the field stores a string — it is who gets to
@@ -105,13 +105,37 @@ async def test_class_link_is_withheld_from_non_members(client):
     assert roster.json()["data"]["team"].get("meeting_url") is None
 
 
-async def test_only_owner_or_admin_may_set_the_class_link(client):
+async def test_any_member_may_share_the_class_link(client):
+    """Admin-created classes have no student owner, so any member must be able
+    to post the room — and the rest of the class is notified."""
     await _member(client, "SPK-26-OWNER", "Owner")
     team_id = await _class("SPK-26-OWNER", "SPK-26-MEMBER")
     member = await _member(client, "SPK-26-MEMBER", "Member")
 
     r = await client.post(f"/api/v1/community/teams/{team_id}/meeting-link",
                           json={"meeting_url": OTHER_MEET}, headers=member)
+    assert r.status_code == 200, r.text
+    assert (await SpeakingTeam.get(team_id)).meeting_url == OTHER_MEET
+
+
+async def test_member_of_an_ownerless_class_may_share_the_link(client):
+    member = await _member(client, "SPK-26-MEMBER", "Member")
+    team = SpeakingTeam(name="Admin Club", owner_student_id="", max_members=4,
+                        member_ids=["SPK-26-MEMBER"])
+    await team.insert()
+
+    r = await client.post(f"/api/v1/community/teams/{team.id}/meeting-link",
+                          json={"meeting_url": MEET}, headers=member)
+    assert r.status_code == 200, r.text
+
+
+async def test_non_member_may_not_set_the_class_link(client):
+    await _member(client, "SPK-26-OWNER", "Owner")
+    team_id = await _class("SPK-26-OWNER")
+    outsider = await _member(client, "SPK-26-OUT", "Outsider")
+
+    r = await client.post(f"/api/v1/community/teams/{team_id}/meeting-link",
+                          json={"meeting_url": OTHER_MEET}, headers=outsider)
     assert r.status_code == 403, r.text
     assert (await SpeakingTeam.get(team_id)).meeting_url is None
 

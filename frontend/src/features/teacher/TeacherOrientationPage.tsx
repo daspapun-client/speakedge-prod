@@ -22,6 +22,7 @@ interface Session {
   status: string;
   student_count: number;
   completed_count: number;
+  is_past?: boolean;
   roster?: RosterRow[];
 }
 
@@ -49,7 +50,7 @@ function SessionCard({ session }: { session: Session }) {
             <p className="font-bold text-slate-900">{session.title}</p>
             <p className="text-xs text-slate-500">
               {session.mode === 'live' && session.scheduled_at ? `${fmtDate(session.scheduled_at)} · ` : ''}
-              {session.duration_min} min · {session.completed_count}/{session.student_count} complete
+              {session.duration_min} min · {session.student_count} booked · {session.completed_count} complete
             </p>
           </div>
         </div>
@@ -123,7 +124,13 @@ export function TeacherOrientationPage() {
   const { data, isLoading } = useQuery({
     queryKey: ['teacher-orientation'],
     queryFn: () => unwrap<Session[]>(api.get('/orientation/teacher/batches')),
+    // A student can book at any moment — keep the roster current without a reload.
+    refetchInterval: 60_000,
+    refetchOnWindowFocus: true,
   });
+  // The server orders them: upcoming soonest-first, then past latest-first.
+  const upcoming = (data ?? []).filter((s) => !s.is_past);
+  const past = (data ?? []).filter((s) => s.is_past);
 
   return (
     <div className="space-y-5">
@@ -131,9 +138,22 @@ export function TeacherOrientationPage() {
       {isLoading ? (
         <div className="animate-pulse space-y-4"><div className="h-40 rounded-xl bg-slate-200" /></div>
       ) : data?.length ? (
-        <div className="space-y-4">
-          {data.map((s) => <SessionCard key={s.id} session={s} />)}
-        </div>
+        <>
+          <section className="space-y-4">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Upcoming sessions</h2>
+            {upcoming.length ? (
+              upcoming.map((s) => <SessionCard key={s.id} session={s} />)
+            ) : (
+              <p className="text-sm text-slate-400">No upcoming sessions.</p>
+            )}
+          </section>
+          {past.length > 0 && (
+            <section className="space-y-4">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">Past sessions</h2>
+              {past.map((s) => <SessionCard key={s.id} session={s} />)}
+            </section>
+          )}
+        </>
       ) : (
         <div className="card flex flex-col items-center py-10 text-center">
           <div className="rounded-2xl bg-slate-100 p-3 text-slate-400"><GraduationCap size={28} /></div>

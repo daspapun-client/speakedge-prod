@@ -5,7 +5,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, unwrap } from '@/lib/api';
 import { parseApiDate, todayIsoIST } from '@/lib/datetime';
 import { scheduleDateParts } from '@/features/batch/shared';
-import { Paginator, StudentAvatar, TableFilter, fmtDay, rupees } from './_shared';
+import { AdminStudentLink, Paginator, StudentAvatar, TableFilter, fmtDay, rupees } from './_shared';
 
 export interface AdminListBatch {
   id: string;
@@ -146,6 +146,107 @@ export function findAdminListBatchByPrimaryId(rows: AdminListBatch[], batchId: s
 
 export function findParentBatchForChild(rows: AdminListBatch[], batchId: string) {
   return rows.find((b) => isParentBatch(b) && b.linked_batch_ids?.includes(batchId));
+}
+
+/** Sessions that can carry a join request. A course row has them per session;
+ *  a loose (non-series) batch carries its requests on the row itself. */
+function requestSessions(b: AdminListBatch): BatchSession[] {
+  if (isParentBatch(b) || b.class_sessions?.length) return batchMeta(b).sessions;
+  return [{ batch_id: b.id, date: b.date ?? b.class_dates?.[0] ?? '', pending: b.pending ?? [] }];
+}
+
+/** Every pending teacher-led join request across `courses`, one row per
+ *  student per course, decided right here. Join requests are filed against a
+ *  child sub-batch, but admins navigate by course — so this is shown both on the
+ *  Teacher-led Batches page (all courses) and on each course's series page. */
+export function JoinRequestsPanel({ courses, showCourse = false, id }:
+  { courses: AdminListBatch[]; showCourse?: boolean; id?: string }) {
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const act = useMutation({
+    mutationFn: ({ batchId, studentId, decision }: { batchId: string; studentId: string; decision: 'approve' | 'reject' }) =>
+      unwrap(api.post(`/teacher/batches/${batchId}/${decision}-join`, { student_id: studentId })),
+    onSuccess: () => {
+      setError(null);
+      qc.invalidateQueries({ queryKey: ['admin-batches'] });
+    },
+    onError: (e: any) => setError(e?.response?.data?.message ?? e?.message ?? 'Could not update the request.'),
+  });
+
+  // One request covers a whole cycle of sittings, so the same student is
+  // pending on several sessions of one course. Decide it once, from the
+  // earliest — the backend applies that decision across every session.
+  type Row = { course: AdminListBatch; session: BatchSession; student: PendingJoin; dates: string[] };
+  const rows: Row[] = [];
+  for (const course of courses) {
+    const byStudent = new Map<string, Row>();
+    for (const s of [...requestSessions(course)].sort((a, b) => (a.date ?? '').localeCompare(b.date ?? ''))) {
+      for (const p of s.pending ?? []) {
+        const row = byStudent.get(p.student_id);
+        if (row) row.dates.push(s.date);
+        else byStudent.set(p.student_id, { course, session: s, student: p, dates: [s.date] });
+      }
+    }
+    rows.push(...byStudent.values());
+  }
+  rows.sort((a, z) => (a.dates[0] ?? '').localeCompare(z.dates[0] ?? ''));
+  if (!rows.length) return null;
+
+  return (
+    <div id={id} className="card scroll-mt-4">
+      <h2 className="text-lg font-bold text-slate-900">Pending join requests ({rows.length})</h2>
+      <p className="mt-0.5 text-xs text-slate-500">
+        Only an admin can approve a teacher-led class request. One decision covers the whole cycle the
+        student asked for — they do not request again each week.
+      </p>
+      {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+      <div className="mt-3 space-y-2">
+        {rows.map(({ course, session, student, dates }) => (
+          <div
+            key={`${course.id}:${student.student_id}`}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-100 bg-amber-50/40 px-3 py-2"
+          >
+            <div className="min-w-0">
+              <AdminStudentLink studentId={student.student_id} name={student.name} photoUrl={student.photo_url} gender={student.gender} />
+              {showCourse && (
+                <p className="mt-0.5 text-xs">
+                  <span className="text-slate-500">Course: </span>
+                  <Link to={adminBatchDetailsPath(course)} className="font-semibold text-brand hover:underline">{course.title}</Link>
+                  {batchTime(course) && <span className="text-slate-500"> · {batchTime(course)}</span>}
+                </p>
+              )}
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                {dates.length > 1
+                  ? `${dates.length} consecutive classes from ${scheduleDateParts(dates[0])?.fullLabel ?? dates[0]}`
+                  : dates[0] ? `Class on ${scheduleDateParts(dates[0])?.fullLabel ?? dates[0]}` : 'Class date not set'}
+              </p>
+              <p className="mt-1"><FeeDueBadge fee={student.fee_due} /></p>
+            </div>
+            <span className="flex flex-wrap items-center gap-2">
+              <Link to={`/admin/batches/${session.batch_id}`} className="text-xs text-brand hover:underline">Open class</Link>
+              <button
+                type="button"
+                className="btn-ghost py-1 text-xs text-green-600"
+                disabled={act.isPending}
+                onClick={() => confirmApproveJoin(student.name, student.fee_due)
+                  && act.mutate({ batchId: session.batch_id, studentId: student.student_id, decision: 'approve' })}
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                className="btn-ghost py-1 text-xs text-red-600"
+                disabled={act.isPending}
+                onClick={() => act.mutate({ batchId: session.batch_id, studentId: student.student_id, decision: 'reject' })}
+              >
+                Reject
+              </button>
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 function fmtClassDay(d: string) {

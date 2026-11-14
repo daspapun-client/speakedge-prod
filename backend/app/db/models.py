@@ -300,7 +300,7 @@ class SpeakingTeam(AuditedDocument):
     class_day: Optional[str] = None   # weekday name, lowercase ("sunday"), IST — matches Batch.day_of_week
     class_time: Optional[str] = None  # "HH:MM" IST
     # Where the class is actually conducted — the Google Meet link, set by admin
-    # or the class owner and published to the members of this class only.
+    # or any member of the class and published to the members of this class only.
     meeting_url: Optional[str] = None
 
     MAX_TEAMS_PER_OWNER: ClassVar[int] = 2

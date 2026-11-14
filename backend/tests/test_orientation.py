@@ -119,3 +119,50 @@ async def test_teacher_shares_join_link(client):
                           headers=teacher, json={"meeting_url": ""})
     assert r.status_code == 200
     assert r.json()["data"]["meeting_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_teacher_sees_upcoming_first_and_is_told_of_bookings(client):
+    """Regression: the teacher's list was ordered by created_at, so a weekly
+    rule's eight sessions interleaved past and future dates and a fresh booking
+    was buried among sessions that had already happened. Upcoming now come
+    first (soonest at the top), past ones follow only while they have students,
+    and the teacher is notified the moment a student books."""
+    from datetime import timedelta
+
+    from app.db.base import utcnow
+    from app.db.models import Notification, OrientationBatch
+
+    sid = "SPK-26-TEST09"
+    await Student(student_id=sid, full_name="Booking Learner",
+                  membership_status=MembershipStatus.active).insert()
+    t = await Teacher(name="Jay", email="j@test.com", phone="9000000009",
+                      status="approved", username="jay").insert()
+    tid = str(t.id)
+    now = utcnow()
+
+    def live(title, delta, students=()):
+        return OrientationBatch(title=title, mode="live", teacher_id=tid,
+                                scheduled_at=now + delta, duration_min=60,
+                                student_ids=list(students))
+
+    # Inserted far-future first, so created_at order would be wrong.
+    for b in [live("later", timedelta(days=14)), live("past-empty", timedelta(days=-3)),
+              live("past-taught", timedelta(days=-10), ["SPK-OLD"]),
+              live("soon", timedelta(days=1)), live("past-recent", timedelta(days=-2), ["SPK-OLD"])]:
+        await b.insert()
+
+    teacher = _auth(Role.teacher, "jay")
+    rows = (await client.get("/api/v1/orientation/teacher/batches", headers=teacher)).json()["data"]
+    assert [(r["title"], r["is_past"]) for r in rows] == [
+        ("soon", False), ("later", False), ("past-recent", True), ("past-taught", True)]
+
+    soon_id = rows[0]["id"]
+    r = await client.post("/api/v1/orientation/me/join", headers=_auth(Role.student, sid),
+                          json={"batch_id": soon_id})
+    assert r.status_code == 200, r.text
+
+    note = await Notification.find_one(Notification.recipient == "jay")
+    assert note and "Booking Learner" in note.body
+    rows = (await client.get("/api/v1/orientation/teacher/batches", headers=teacher)).json()["data"]
+    assert rows[0]["student_count"] == 1

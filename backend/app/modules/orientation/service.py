@@ -13,7 +13,7 @@ orientation occurrence is built from and what makes one untouchable: a student
 having joined it, or the session already being over.
 
 There is no reading walkthrough: the student books a session and attends it."""
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from app.db.base import utcnow
 from app.db.models import OrientationBatch, OrientationSlotRule, Student, Teacher
@@ -86,6 +86,31 @@ def has_started(batch: OrientationBatch) -> bool:
     sessions never expire — there is no start time to pass."""
     when = to_naive_utc(batch.scheduled_at)
     return bool(when and when < weekly.now_naive_utc())
+
+
+def has_ended(batch: OrientationBatch) -> bool:
+    """A dated session whose start + duration is behind us. Undated sessions
+    never end on their own."""
+    when = to_naive_utc(batch.scheduled_at)
+    if not when:
+        return False
+    return when + timedelta(minutes=batch.duration_min or 0) < weekly.now_naive_utc()
+
+
+async def notify_teacher_of_booking(batch: OrientationBatch, student: Student) -> None:
+    """Tell the assigned teacher a student booked their session — otherwise the
+    only sign of it is a roster count changing on a page they may not reopen."""
+    if not batch.teacher_id:
+        return
+    teacher = await Teacher.get(batch.teacher_id)
+    if not teacher or not teacher.username:
+        return
+    when = to_ist(batch.scheduled_at)
+    on = f" on {when.strftime('%a %d %b, %I:%M %p')} IST" if when else ""
+    await notif.notify(
+        teacher.username, "New orientation booking",
+        f'{student.full_name or student.student_id} booked "{batch.title}"{on}.',
+        "info", push_url="/teacher/orientation")
 
 
 async def open_batches_for(student: Student) -> list[dict]:
