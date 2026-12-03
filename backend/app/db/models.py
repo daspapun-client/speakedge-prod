@@ -778,6 +778,11 @@ class BatchSeries(AuditedDocument):
     start_date: str  # "YYYY-MM-DD"
     end_date: str    # "YYYY-MM-DD"
     schedule: Optional[str] = None  # freeform note
+    # Students who left the course (or were removed by admin) — their past
+    # sittings keep them on the roster as history, so without this a monthly
+    # payment's `batch_enrolment.extend` would seat them back in. Cleared as
+    # soon as they are enrolled again (request / approval / admin add).
+    left_ids: list[str] = Field(default_factory=list)
 
     class Settings:
         name = "batch_series"

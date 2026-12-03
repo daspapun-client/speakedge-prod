@@ -309,3 +309,28 @@ async def test_a_lapsed_cycle_frees_the_slot_and_the_student_can_leave(client):
 
     r = await client.post(f"/api/v1/teacher/batches/{seat.id}/leave", headers=student)
     assert r.status_code == 404
+
+
+async def test_a_course_left_is_not_re_seated_by_the_next_monthly_payment(client):
+    """Leaving keeps the past sittings as history — a monthly payment must not
+    read those as 'still enrolled' and put the student back in the course they
+    left (and onto a plan slot now used by the course they moved to)."""
+    student = await _student_headers(client)
+    series_id, ids = await _weekly_course(weeks=8)
+    today = datetime.now(enrol.IST).date()
+    teacher = await Teacher.find_one(Teacher.teacher_id == "TCH-26-AAA111")
+    await Batch(series_id=series_id, teacher_id=str(teacher.id), title="Evening Speaking",
+                date=(today - timedelta(weeks=1)).isoformat(),
+                student_ids=[STUDENT]).insert()  # a sitting already taught
+    await enrol.top_up(series_id, STUDENT)
+
+    r = await client.post(f"/api/v1/teacher/batches/{ids[0]}/leave", headers=student)
+    assert r.status_code == 200, r.text
+    assert (await BatchSeries.get(series_id)).left_ids == [STUDENT]
+    assert await enrol.extend(STUDENT) == {}
+    assert await _seats(STUDENT, series_id) == [(today - timedelta(weeks=1)).isoformat()]
+
+    # Rejoining clears the marker, so the next fee rolls the seat forward again.
+    r = await client.post(f"/api/v1/teacher/batches/{ids[0]}/request-join", headers=student)
+    assert r.status_code == 200, r.text
+    assert (await BatchSeries.get(series_id)).left_ids == []

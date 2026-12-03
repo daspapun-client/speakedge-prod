@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import {
   UserPlus, Users, MessageCircle, AlertTriangle, Plus, Search,
   Sparkles, Compass, Heart, Loader2, Clock, Pencil, ArrowRight,
-  ClipboardCheck, Star, Ban, UserMinus, ChevronDown, Lock, Video, Link2, type LucideIcon,
+  ClipboardCheck, Star, Ban, UserMinus, ChevronDown, Lock, Video, Link2, LogOut, type LucideIcon,
 } from 'lucide-react';
 import { api, unwrap } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -402,15 +402,19 @@ function GroupCard({
   team: t,
   subject,
   joining,
+  leaving = false,
   access,
   onJoin,
+  onLeave,
   onViewMembers,
 }: {
   team: Team;
   subject: string | null;
   joining: boolean;
+  leaving?: boolean;
   access?: ClassAccess;
   onJoin: () => void;
+  onLeave?: () => void;
   onViewMembers: () => void;
 }) {
   const joined = t.member_ids.includes(subject ?? '');
@@ -535,6 +539,21 @@ function GroupCard({
               {t.meeting_url ? 'Update link' : 'Share link'}
             </button>
           </div>
+        )}
+        {joined && onLeave && (
+          // Leaving frees the plan's class allowance for another class.
+          <button
+            type="button"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-red-600 ring-1 ring-red-200/70 transition hover:bg-red-50 disabled:opacity-60"
+            disabled={leaving}
+            onClick={() => {
+              const note = isOwner && memberCount > 1 ? ' Ownership passes to another member.' : '';
+              if (window.confirm(`Leave "${t.name}"? You can join another community class afterwards.${note}`)) onLeave();
+            }}
+          >
+            {leaving ? <Loader2 size={14} className="animate-spin" /> : <LogOut size={14} className="shrink-0" />}
+            {leaving ? 'Leaving…' : 'Leave class'}
+          </button>
         )}
         {showMeeting && (
           <MeetingLinkModal
@@ -695,6 +714,8 @@ export function CommunityPage() {
           body: "Waiting for the community class owner's approval. You'll be notified.",
           ok: true,
         });
+      } else {
+        setDialog({ title: 'You left the class', body: 'Your place is free — you can join another community class now.', ok: true });
       }
     },
     onError: (e: Error) => setDialog({ title: "Can't do that", body: e.message }),
@@ -928,8 +949,10 @@ export function CommunityPage() {
                 team={t}
                 subject={subject}
                 joining={joinLeave.isPending}
+                leaving={joinLeave.isPending && joinLeave.variables?.action === 'leave' && joinLeave.variables.id === t.id}
                 access={access}
                 onJoin={() => joinLeave.mutate({ id: t.id, action: 'join' })}
+                onLeave={() => joinLeave.mutate({ id: t.id, action: 'leave' })}
                 onViewMembers={() => setMembersModal({ id: t.id, name: t.name })}
               />
             ))}
@@ -1003,8 +1026,10 @@ export function CommunityPage() {
                       team={t}
                       subject={subject}
                       joining={joinLeave.isPending}
+                      leaving={joinLeave.isPending && joinLeave.variables?.action === 'leave' && joinLeave.variables.id === t.id}
                       access={access}
                       onJoin={() => joinLeave.mutate({ id: t.id, action: 'join' })}
+                      onLeave={() => joinLeave.mutate({ id: t.id, action: 'leave' })}
                       onViewMembers={() => setMembersModal({ id: t.id, name: t.name })}
                     />
                   ))}

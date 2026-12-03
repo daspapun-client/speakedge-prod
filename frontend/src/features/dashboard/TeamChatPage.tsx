@@ -633,7 +633,7 @@ export function TeamChatPage() {
             </button>
           )}
           {!adminView && (
-            <button type="button" className="btn-ghost inline-flex items-center gap-1 px-2.5 py-1.5 text-xs" disabled={actionPending} onClick={() => leaveTeam.mutate()}>
+            <button type="button" className="btn-ghost inline-flex items-center gap-1 px-2.5 py-1.5 text-xs" disabled={actionPending} onClick={() => { if (window.confirm(`Leave "${team.name}"? You can join another community class afterwards.`)) leaveTeam.mutate(); }}>
               {leaveTeam.isPending ? <Loader2 size={13} className="animate-spin" /> : <LogOut size={13} />}
               Leave
             </button>

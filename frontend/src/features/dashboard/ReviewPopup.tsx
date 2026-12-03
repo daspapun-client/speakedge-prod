@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Calendar, CheckCircle2, Clock, GraduationCap, Loader2, Star, XCircle } from 'lucide-react';
 import { api, unwrap } from '@/lib/api';
 import { StudentAvatar } from '@/features/admin/_shared';
@@ -22,6 +22,24 @@ interface PendingReview {
   day_of_week?: string | null;
 }
 
+/** Layout viewport ignores the mobile keyboard; the visual viewport does not. */
+function useVisibleFrame() {
+  const [frame, setFrame] = useState<{ top: number; height: number } | null>(null);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const sync = () => setFrame({ top: vv.offsetTop, height: vv.height });
+    sync();
+    vv.addEventListener('resize', sync);
+    vv.addEventListener('scroll', sync);
+    return () => {
+      vv.removeEventListener('resize', sync);
+      vv.removeEventListener('scroll', sync);
+    };
+  }, []);
+  return frame;
+}
+
 function sessionTimeLabel(review: PendingReview) {
   if (review.class_time) return review.class_time;
   if (review.slot_start && review.slot_end) return `${review.slot_start}–${review.slot_end}`;
@@ -35,6 +53,7 @@ function sessionTimeLabel(review: PendingReview) {
  */
 export function ReviewPopup() {
   const qc = useQueryClient();
+  const frame = useVisibleFrame();
   const [attended, setAttended] = useState<boolean | null>(null);
   const [rating, setRating] = useState(0);
   const [feedback, setFeedback] = useState('');
@@ -59,6 +78,16 @@ export function ReviewPopup() {
   });
 
   const review = data?.[0];
+
+  useEffect(() => {
+    if (!review) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [review]);
+
   if (!review) return null;
 
   const batchTitle = review.batch_title || review.batch_name;
@@ -79,7 +108,7 @@ export function ReviewPopup() {
 
   const choiceCard = (selected: boolean, tone: 'yes' | 'no') => {
     const base =
-      'group relative flex flex-col items-center gap-2 rounded-2xl border-2 px-4 py-4 text-center transition-all duration-200 disabled:opacity-60';
+      'group relative flex flex-col items-center gap-1.5 rounded-2xl border-2 px-3 py-3 text-center transition-all duration-200 disabled:opacity-60 sm:gap-2 sm:px-4 sm:py-4';
     if (selected && tone === 'yes') {
       return `${base} border-brand bg-brand/5 shadow-[0_8px_24px_rgba(47,128,237,0.12)] ring-2 ring-brand/15`;
     }
@@ -89,10 +118,29 @@ export function ReviewPopup() {
     return `${base} border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/80 hover:shadow-sm`;
   };
 
+  const dialogMaxHeight = frame
+    ? `calc(${frame.height}px - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))`
+    : 'calc(100dvh - 1.5rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))';
+
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/60 bg-white shadow-2xl shadow-slate-900/10">
-        <div className="bg-gradient-to-br from-brand via-brand to-brand-light px-6 py-5 text-white">
+    <div
+      className="fixed inset-x-0 z-[60] overflow-y-auto overscroll-contain bg-slate-900/50 backdrop-blur-sm"
+      style={{
+        top: frame?.top ?? 0,
+        height: frame?.height ?? '100dvh',
+        bottom: 'auto',
+        paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))',
+        paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))',
+        paddingLeft: 'max(0.75rem, env(safe-area-inset-left, 0px))',
+        paddingRight: 'max(0.75rem, env(safe-area-inset-right, 0px))',
+      }}
+    >
+      <div className="flex min-h-full justify-center">
+      <div
+        className="my-auto w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl border border-white/60 bg-white shadow-2xl shadow-slate-900/10"
+        style={{ maxHeight: dialogMaxHeight }}
+      >
+        <div className="sticky top-0 z-10 bg-gradient-to-br from-brand via-brand to-brand-light px-4 py-4 text-white sm:px-6 sm:py-5">
           <div className="flex items-start gap-3">
             <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/20 bg-white/15 backdrop-blur-sm">
               <Calendar size={20} strokeWidth={2.25} />
@@ -104,7 +152,7 @@ export function ReviewPopup() {
           </div>
         </div>
 
-        <div className="px-6 py-5">
+        <div className="px-4 py-4 sm:px-6 sm:py-5">
           <div className="overflow-hidden rounded-xl border border-slate-100 bg-gradient-to-br from-slate-50 to-white">
             <div className="border-b border-slate-100 px-4 py-3">
               <p className="text-[10px] font-bold uppercase tracking-wider text-brand">Class session</p>
@@ -267,27 +315,6 @@ export function ReviewPopup() {
                 />
               </div>
 
-              {submit.isError && (
-                <p className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
-                  {(submit.error as Error).message}
-                </p>
-              )}
-
-              <button
-                type="button"
-                className="btn-primary mt-4 w-full py-3"
-                disabled={!canSubmit || submit.isPending}
-                onClick={() => submit.mutate({ id: review.id, body: { attended: true, rating, feedback } })}
-              >
-                {submit.isPending ? (
-                  <span className="inline-flex items-center gap-2">
-                    <Loader2 size={16} className="animate-spin" />
-                    Submitting…
-                  </span>
-                ) : (
-                  'Submit review'
-                )}
-              </button>
             </div>
           )}
 
@@ -297,6 +324,32 @@ export function ReviewPopup() {
             </p>
           )}
         </div>
+
+        {attended === true && (
+          <div className="sticky bottom-0 z-10 border-t border-slate-100 bg-white px-4 py-3 sm:px-6">
+            {submit.isError && (
+              <p className="mb-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
+                {(submit.error as Error).message}
+              </p>
+            )}
+            <button
+              type="button"
+              className="btn-primary w-full py-3"
+              disabled={!canSubmit || submit.isPending}
+              onClick={() => submit.mutate({ id: review.id, body: { attended: true, rating, feedback } })}
+            >
+              {submit.isPending ? (
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 size={16} className="animate-spin" />
+                  Submitting…
+                </span>
+              ) : (
+                'Submit review'
+              )}
+            </button>
+          </div>
+        )}
+      </div>
       </div>
     </div>
   );

@@ -14,7 +14,7 @@ is only the "one decision, applied across the cycle" layer on top of it.
 """
 from datetime import datetime, timedelta, timezone
 
-from app.db.models import Batch
+from app.db.models import Batch, BatchSeries
 
 IST = timezone(timedelta(hours=5, minutes=30))  # product is India-only
 
@@ -44,6 +44,23 @@ async def sessions(series_id: str) -> list[Batch]:
     rows = await Batch.find(Batch.series_id == series_id,
                             Batch.is_archived == False).to_list()  # noqa: E712
     return sorted(rows, key=session_date)
+
+
+async def _mark_left(series_id: str, student_id: str, left: bool) -> None:
+    """Record (or clear) that the student is off this course by choice/admin.
+
+    Past sittings keep a leaver on their roster as attendance history, which is
+    indistinguishable from a lapsed cycle — :func:`extend` reads this marker so
+    a monthly payment never seats somebody back in a course they left."""
+    series = await BatchSeries.get(series_id)
+    if not series or (student_id in series.left_ids) == left:
+        return
+    if left:
+        series.left_ids.append(student_id)
+    else:
+        series.left_ids.remove(student_id)
+    series.touch()
+    await series.save()
 
 
 def is_current(batch: Batch) -> bool:
@@ -80,6 +97,8 @@ async def request(series_id: str, student_id: str) -> list[Batch]:
         b.touch()
         await b.save()
         touched.append(b)
+    if touched:
+        await _mark_left(series_id, student_id, False)
     return touched
 
 
@@ -107,6 +126,8 @@ async def decide(series_id: str, student_id: str, *, approve: bool) -> list[Batc
         b.touch()
         await b.save()
         touched.append(b)
+    if approve and touched:
+        await _mark_left(series_id, student_id, False)
     return touched
 
 
@@ -119,6 +140,7 @@ async def top_up(series_id: str, student_id: str) -> list[Batch]:
     already holding a full cycle of upcoming classes gains nothing, so a re-run
     or a duplicate webhook cannot over-enrol them.
     """
+    await _mark_left(series_id, student_id, False)
     rows = upcoming(await sessions(series_id))
     held = sum(1 for b in rows if student_id in b.student_ids)
     touched = []
@@ -154,6 +176,8 @@ async def remove(series_id: str, student_id: str) -> list[Batch]:
         b.touch()
         await b.save()
         touched.append(b)
+    if touched:
+        await _mark_left(series_id, student_id, True)
     return touched
 
 
@@ -169,12 +193,18 @@ async def extend(student_id: str) -> dict[str, int]:
     :data:`SESSIONS_PER_CYCLE` upcoming sessions of each course they are already
     enrolled in — no fresh request, no second approval.
 
+    A course the student left (or was removed from) is skipped: its past
+    sittings still list them as history, but they are no longer enrolled.
+
     Returns ``{series_id: sessions_added}`` for the ones that grew.
     """
     joined = await Batch.find({"is_archived": False, "student_ids": student_id,
                                "series_id": {"$ne": None}}).to_list()
     added: dict[str, int] = {}
     for series_id in {b.series_id for b in joined if b.series_id}:
+        series = await BatchSeries.get(series_id)
+        if series and student_id in series.left_ids:
+            continue
         n = len(await top_up(series_id, student_id))
         if n:
             added[series_id] = n

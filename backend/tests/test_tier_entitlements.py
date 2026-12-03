@@ -144,3 +144,25 @@ async def test_silver_may_request_one_teacher_led_batch(client):
     r = await client.post(f"/api/v1/teacher/batches/{batch_id}/request-join", headers=sh)
     assert r.status_code == 200, r.text
     assert (await Batch.get(batch_id)).pending_ids == ["SPK-26-SILVER3"]
+
+
+async def test_leaving_a_community_class_frees_the_place_for_another(client):
+    """Reported bug: no way to leave a community class. Leaving must take the
+    member off the class and hand the plan's class allowance back."""
+    await _seed_catalogue(client)
+    sh = await _member(client, "SPK-26-LEAVE1", "Basic")
+    full = [SpeakingTeam(name=f"Club {i}", description="x", max_members=4,
+                         owner_student_id="", member_ids=["SPK-26-LEAVE1"]) for i in range(2)]
+    for t in full:
+        await t.insert()
+    access = (await client.get("/api/v1/community/class-access", headers=sh)).json()["data"]
+    assert access["joined"] == 2 and access["can_join"] is False
+
+    r = await client.post(f"/api/v1/community/teams/{full[0].id}/leave", headers=sh)
+    assert r.status_code == 200, r.text
+    assert "SPK-26-LEAVE1" not in (await SpeakingTeam.get(full[0].id)).member_ids
+    access = (await client.get("/api/v1/community/class-access", headers=sh)).json()["data"]
+    assert access["joined"] == 1 and access["can_join"] is True
+
+    r = await client.post(f"/api/v1/community/teams/{full[0].id}/leave", headers=sh)
+    assert r.status_code == 404
