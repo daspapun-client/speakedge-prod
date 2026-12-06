@@ -4,7 +4,7 @@ API-first **modular monolith**: **React + TypeScript (Vite/PWA)** ⇄ **Python 3
 
 > **What's in this build.** The full **Identity Spine is implemented and tested end-to-end** (auth → activation codes → membership + 72h verification → student dashboard → admin → Razorpay payments → invoices → notifications). All **16 domain modules exist as real, extendable endpoints** (community, teacher, partner, orientation, exams/certification, video, analytics, leads, subscription) so nothing from the spec is structurally missing. Deferred module depth is listed in [`docs/01-7-Day-Project-Plan.md`](docs/01-7-Day-Project-Plan.md) §6.
 
----
+--- sdg
 
 ## Scale & concurrency (target: 1000 concurrent users)
 
