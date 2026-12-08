@@ -87,7 +87,9 @@ async def overview(admin: CurrentUser = Depends(require_admin)):
         {"status": {"$in": [PaymentStatus.paid.value, PaymentStatus.manually_approved.value]}}
     ).sum(Payment.amount) or 0
     community = await CommunityProfile.find(CommunityProfile.is_archived == False).count()  # noqa: E712
-    teachers = await Teacher.find(Teacher.status == "approved").count()
+    teachers = await Teacher.find(
+        Teacher.status == "approved", Teacher.is_archived == False  # noqa: E712
+    ).count()
     partners = await Partner.find(Partner.status == "approved").count()
     examiners = await User.find(User.role == Role.examiner, User.is_active == True).count()  # noqa: E712
     book_orders = await BookOrder.find(BookOrder.is_archived == False).count()  # noqa: E712

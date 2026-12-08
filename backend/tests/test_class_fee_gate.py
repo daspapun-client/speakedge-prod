@@ -1,17 +1,17 @@
-"""An unpaid monthly fee and the teacher-led class it pays for.
+"""The monthly fee and the teacher-led class it pays for.
 
-The bug this covers: a student opened the monthly-fee checkout, cancelled it,
-then asked to join a class — and admin approved, because nothing on the join
-request said the fee was still due. So: an overdue fee refuses the request
-outright, the admin queue shows what each requester owes, and a checkout nobody
-completed no longer sits in the payments list looking like a payment.
+Classes are prepaid: one monthly fee buys one cycle (payments/monthly.py). So a
+join request needs a prepaid class still unspent — otherwise it is refused
+before it reaches admin, and the card offers the fee instead. The admin queue
+shows each requester's standing, and a checkout nobody completed no longer sits
+in the payments list looking like a payment.
 """
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.db.models import Attendance, Batch, Payment, PaymentStatus, Subscription
-from app.modules.payments import monthly
+from app.db.models import Batch, Payment, PaymentStatus, Subscription
+from app.shared import batch_enrolment as enrol
 from tests.test_weekly_batch_enrolment import (
     STUDENT,
     _admin_headers,
@@ -22,24 +22,30 @@ from tests.test_weekly_batch_enrolment import (
 pytestmark = pytest.mark.asyncio
 
 
-async def _backdate(client, *, days: int, class_started: bool) -> Subscription:
-    """Move the Gold membership's start `days` back. With `class_started` the
-    student also attended a class that first day, so month 1 is owed."""
-    await client.get("/api/v1/payments/plans")  # seeds PlanConfig
-    sub = await Subscription.find_one(Subscription.student_id == STUDENT)
-    sub.started_at = datetime.now(timezone.utc) - timedelta(days=days)
-    sub.billing_start_at = sub.started_at if class_started else None
-    await sub.save()
-    if class_started:
-        await Attendance(batch_id="B0", date=f"{sub.started_at:%Y-%m-%d}", present_ids=[STUDENT],
-                         status="approved", approved=True).insert()
-    return sub
+async def _gold(client) -> None:
+    await client.get("/api/v1/payments/plans")  # seeds PlanConfig (Gold has a monthly fee)
 
 
-async def test_overdue_fee_blocks_a_join_request_until_it_is_paid(client):
+async def _fee(status=PaymentStatus.paid, order="order_test_paid") -> Payment:
+    p = Payment(student_id=STUDENT, kind="monthly", plan="Gold", amount=29900,
+                due_month="2026-11", razorpay_order_id=order, status=status)
+    await p.insert()
+    return p
+
+
+async def _past_seats(n: int) -> None:
+    """Seat the student on n classes that already happened, on another course."""
+    today = datetime.now(enrol.IST).date()
+    for i in range(1, n + 1):
+        await Batch(teacher_id="T1", title="Old course",
+                    date=(today - timedelta(weeks=i)).isoformat(),
+                    student_ids=[STUDENT]).insert()
+
+
+async def test_no_prepaid_class_left_blocks_a_join_until_the_fee_is_paid(client):
     student = await _student_headers(client)
     _, batch_ids = await _weekly_course()
-    await _backdate(client, days=40, class_started=True)
+    await _gold(client)
 
     r = await client.post(f"/api/v1/teacher/batches/{batch_ids[0]}/request-join", headers=student)
     assert r.status_code == 403, r.text
@@ -47,14 +53,11 @@ async def test_overdue_fee_blocks_a_join_request_until_it_is_paid(client):
     assert not (await Batch.get(batch_ids[0])).pending_ids  # nothing reached admin
 
     data = (await client.get("/api/v1/teacher/browse-batches", headers=student)).json()["data"]
-    assert data["fee_due"]["overdue"] is True
+    assert data["fee_due"]["reason"] == "prepay"
     assert data["can_join"] is False
 
     # A checkout that was opened and abandoned settles nothing…
-    due = await monthly.next_due(STUDENT)
-    pay = Payment(student_id=STUDENT, kind="monthly", plan="Gold", amount=due["amount"],
-                  due_month=due["due_month"], razorpay_order_id="order_test_abandoned")
-    await pay.insert()
+    pay = await _fee(status=PaymentStatus.created, order="order_test_abandoned")
     r = await client.post(f"/api/v1/teacher/batches/{batch_ids[0]}/request-join", headers=student)
     assert r.status_code == 403
 
@@ -65,30 +68,37 @@ async def test_overdue_fee_blocks_a_join_request_until_it_is_paid(client):
     assert r.status_code == 200, r.text
 
 
-async def test_a_fee_only_coming_up_does_not_block(client):
+async def test_classes_taken_unpaid_block_with_the_overdue_date(client):
     student = await _student_headers(client)
     _, batch_ids = await _weekly_course()
-    await _backdate(client, days=10, class_started=True)
+    await _gold(client)
+    await _fee()
+    await _past_seats(5)  # one class beyond the four paid for
+
+    r = await client.post(f"/api/v1/teacher/batches/{batch_ids[0]}/request-join", headers=student)
+    assert r.status_code == 403
+    assert "was due on" in r.json()["message"]
+
+
+async def test_a_first_month_bought_at_checkout_lets_them_join(client):
+    student = await _student_headers(client)
+    _, batch_ids = await _weekly_course()
+    await _gold(client)
+    await Subscription.find(Subscription.student_id == STUDENT).update(
+        {"$set": {"first_month_included": True}})
     r = await client.post(f"/api/v1/teacher/batches/{batch_ids[0]}/request-join", headers=student)
     assert r.status_code == 200, r.text
 
 
-async def test_a_member_who_never_had_a_class_can_request_their_first(client):
-    """No class ever attended: nothing is owed, however long ago they joined."""
-    student = await _student_headers(client)
-    _, batch_ids = await _weekly_course()
-    await _backdate(client, days=40, class_started=False)
-    r = await client.post(f"/api/v1/teacher/batches/{batch_ids[0]}/request-join", headers=student)
-    assert r.status_code == 200, r.text
-
-
-async def test_admin_sees_the_due_on_the_join_request(client):
+async def test_admin_sees_the_fee_on_the_join_request(client):
     admin = await _admin_headers(client)
     student = await _student_headers(client)
     series_id, batch_ids = await _weekly_course()
+    await _gold(client)
+    await _fee()
     await client.post(f"/api/v1/teacher/batches/{batch_ids[0]}/request-join", headers=student)
-    # The fee falls overdue while the request is still waiting on admin.
-    await _backdate(client, days=40, class_started=True)
+    # Classes taken elsewhere eat the prepaid ones while the request waits.
+    await _past_seats(5)
 
     rows = (await client.get("/api/v1/teacher/admin/batches", headers=admin)).json()["data"]
     course = [r for r in rows if r["series_id"] == series_id][0]

@@ -462,7 +462,7 @@ async def admin_complete(batch_id: str, body: CompleteStudents,
 # Teacher
 # --------------------------------------------------------------------------
 async def _own_teacher(user: CurrentUser) -> Teacher:
-    t = await Teacher.find_one(Teacher.username == user.subject)
+    t = await Teacher.find_one(Teacher.username == user.subject, Teacher.is_archived == False)  # noqa: E712
     if not t:
         raise NotFoundError("No teacher profile linked to this account")
     return t

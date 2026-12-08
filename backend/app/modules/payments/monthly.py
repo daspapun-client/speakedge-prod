@@ -1,32 +1,14 @@
-"""Monthly fee due dates.
+"""Monthly fees — a prepaid ledger of teacher-led classes.
 
 There is no recurring-billing engine: `PlanConfig.monthly_fee` is quoted on the
-plan card and collected separately. This module derives *when* each monthly fee
-falls due so the student can be reminded and pay on time.
+plan card and collected separately. One monthly fee buys one cycle of classes
+(``SESSIONS_PER_CYCLE`` sittings per weekly class the plan includes), paid in
+advance. See the ledger section below: what a student owes is derived live
+from their paid monthly payments against the sittings they hold seats on.
 
-Rule: the admission/membership fee is charged upfront at checkout, so the first
-monthly fee falls due one calendar month after the student's *first teacher-led
-class*, and every month after that until the subscription expires. A month
-counts as settled once a paid ``Payment(kind="monthly", due_month="YYYY-MM")``
-exists.
-
-Buyers may also pay that first monthly fee at checkout, alongside the admission
-fee. ``Subscription.first_month_included`` records that, and the derived
-schedule then starts at month 2 — there is no monthly Payment row to match
-against, because the money came in on the admission order.
-
-The anchor is ``Subscription.billing_start_at`` — the class start date, set by
-an admin (auto-suggested from the first batch the student is enrolled in).
-Until it is set the schedule falls back to ``started_at``, so a subscription
-that predates this field keeps its old dates.
-
-**A fee is only owed for a month the student actually attended.** Holding a
-membership, or a seat on a batch, is not enough: month *n* covers the cycle
-that ends on its due date, and it is owed only when an approved, held
-``Attendance`` marks the student present inside that cycle (``owed_due_dates``).
-With no attendance at all nothing is due, and without an admin class start date
-the cycle counts from the first class attended. It is derived live, so existing
-members are re-read under this rule — no data to migrate.
+The date helpers at the top (``due_dates`` and friends) are only the monthly
+*cycle calendar* anchored on ``Subscription.billing_start_at`` — what a Pro
+downgrade waits for. Nothing about money reads them.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -87,39 +69,9 @@ def _cycles(sub: Subscription, anchor: datetime) -> list[tuple[datetime, datetim
 
 def due_dates(sub: Subscription) -> list[datetime]:
     """The monthly cycle's calendar — every due date, attended or not. What is
-    actually owed is ``owed_due_dates``; this is only the cycle boundaries."""
+    actually owed comes from the ledger (``next_due``); this is only the cycle
+    boundaries."""
     return [due for _, due in _cycles(sub, billing_anchor(sub))]
-
-
-def owed_due_dates(sub: Subscription, attended: list[datetime]) -> list[datetime]:
-    """The due dates the student owes: one per cycle in which they attended a
-    class. Counted from the admin's class start date, else from the first class
-    attended; no attendance means nothing is owed."""
-    if not attended:
-        return []
-    anchor = _aware(sub.billing_start_at) if getattr(sub, "billing_start_at", None) else attended[0]
-    # Attendance is a date, so cycles are too — a class on the start day counts.
-    anchor = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
-    return [due for start, due in _cycles(sub, anchor)
-            if any(start <= a < due for a in attended)]
-
-
-async def attended_dates(student_id: str) -> list[datetime]:
-    """Dates the student was marked present in a teacher-led class that was
-    held and approved by admin, oldest first."""
-    from app.db.models import Attendance
-
-    rows = await Attendance.find(
-        {"present_ids": student_id, "status": "approved", "is_archived": False}).to_list()
-    out: set[datetime] = set()
-    for a in rows:
-        if not a.class_held:
-            continue
-        try:
-            out.add(datetime.strptime(a.date, "%Y-%m-%d").replace(tzinfo=timezone.utc))
-        except ValueError:
-            continue
-    return sorted(out)
 
 
 def month_key(dt: datetime) -> str:
@@ -156,76 +108,275 @@ async def suggest_class_start(student_id: str) -> datetime | None:
         return None
 
 
-async def next_due(student_id: str) -> dict | None:
-    """The student's next unsettled monthly fee, or None if nothing is owed.
+# ---------------------------------------------------------------------------
+# Prepaid class ledger — what the money is actually owed on.
+#
+# One monthly fee buys one cycle of teacher-led classes: SESSIONS_PER_CYCLE
+# sittings of each weekly class the plan includes (``classes_per_week``). Every
+# sitting a student holds a seat on consumes one of those prepaid classes, and
+# the ledger is simply  paid-for  -  taken.  It is derived live from the payments
+# and the batch rosters, so it needs no stored counter and nothing to migrate —
+# and it cannot drift from what actually happened.
+#
+# The rule this replaced billed in arrears, one month after the first class,
+# and only for classes an admin had *approved* attendance for. Attendance
+# approval lagged (54 pending to 6 approved on the live site), so in practice
+# nobody owed anything and students sat whole courses without paying. A skipped
+# month still costs nothing: a student who holds no seat takes nothing.
+# ---------------------------------------------------------------------------
 
-    Overdue months are returned too (with a negative ``days_until``) so the
-    reminder keeps showing until the payment actually lands.
-    """
+
+def _ist_today() -> str:
+    from app.shared.batch_enrolment import _today
+    return _today()
+
+
+def _as_due(day: str) -> datetime:
+    return datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+
+async def classes_taken(student_id: str) -> list[str]:
+    """Every teacher-led sitting the student holds (or held) a seat on, as
+    "YYYY-MM-DD", oldest first.
+
+    A sitting archived *after* its date still ran (a course deleted once it was
+    over), so it counts; one archived before its date was called off and does
+    not. Nor does one the teacher reported as not held."""
+    from app.db.models import Attendance, Batch
+
+    rows = await Batch.find({"student_ids": student_id}).to_list()
+    not_held = {
+        (a.batch_id, a.date)
+        for a in await Attendance.find({"batch_id": {"$in": [str(b.id) for b in rows]},
+                                        "class_held": False, "is_archived": False}).to_list()
+    }
+    out: list[str] = []
+    for b in rows:
+        archived_on = _aware(b.archived_at).strftime("%Y-%m-%d") if b.archived_at else None
+        for day in ([b.date] if b.date else list(b.class_dates or [])):
+            if not day:
+                continue
+            if b.is_archived and (archived_on is None or day >= archived_on):
+                continue
+            if (str(b.id), day) in not_held:
+                continue
+            out.append(day)
+    return sorted(out)
+
+
+async def fees_paid(student_id: str) -> int:
+    """Monthly fees the student has paid: settled ``kind="monthly"`` payments,
+    plus a first month bought together with the admission fee."""
+    paid = await Payment.find({"student_id": student_id, "kind": "monthly",
+                               "status": {"$in": PAID_STATUSES}}).count()
+    bundled = await Payment.find({"student_id": student_id, "first_month_included": True,
+                                  "status": {"$in": PAID_STATUSES}}).count()
+    if not bundled and await Subscription.find_one({"student_id": student_id,
+                                                    "first_month_included": True}):
+        bundled = 1  # guest bundle: the payment predates the account
+    return paid + bundled
+
+
+async def _active(student_id: str) -> tuple[Subscription | None, PlanConfig | None]:
     sub = await Subscription.find_one(
         Subscription.student_id == student_id,
         Subscription.is_active == True,  # noqa: E712
     )
     if not sub:
-        return None
+        return None, None
     cfg = await PlanConfig.find_one(PlanConfig.plan == sub.plan)
     if not cfg or cfg.monthly_fee <= 0:
-        return None
+        return sub, None
+    return sub, cfg
 
-    attended = await attended_dates(student_id)
-    dues = owed_due_dates(sub, attended)
-    if not dues:
-        return None
 
-    paid = {
-        p.due_month
-        for p in await Payment.find({
-            "student_id": student_id,
-            "kind": "monthly",
-            "status": {"$in": PAID_STATUSES},
-        }).to_list()
-        if p.due_month
+def classes_per_fee(cfg: PlanConfig) -> int:
+    from app.shared.batch_enrolment import SESSIONS_PER_CYCLE
+    return SESSIONS_PER_CYCLE * max(1, cfg.classes_per_week or 0)
+
+
+async def ledger(student_id: str) -> dict | None:
+    """Paid-for vs taken, or None when the plan carries no monthly fee."""
+    sub, cfg = await _active(student_id)
+    if not cfg:
+        return None
+    taken = await classes_taken(student_id)
+    paid = await fees_paid(student_id) * classes_per_fee(cfg)
+    return {"sub": sub, "cfg": cfg, "taken": taken, "paid_classes": paid,
+            "available": paid - len(taken)}
+
+
+async def available_classes(student_id: str) -> int | None:
+    """Prepaid classes the student has not used yet (negative = taken unpaid);
+    None when their plan has no monthly fee."""
+    led = await ledger(student_id)
+    return led["available"] if led else None
+
+
+async def _next_class_after_cycle(student_id: str) -> str | None:
+    """The first class the student would lose when their seats run out: the
+    sitting after their last upcoming seat, earliest across their courses."""
+    from app.db.models import Batch, BatchSeries
+    from app.shared import batch_enrolment as enrol
+
+    today = _ist_today()
+    held = await Batch.find({"is_archived": False, "student_ids": student_id,
+                             "series_id": {"$ne": None}}).to_list()
+    best: str | None = None
+    for series_id in {b.series_id for b in held}:
+        mine = [enrol.session_date(b) for b in held if b.series_id == series_id]
+        last = max(mine)
+        if last < today:
+            continue  # cycle already over: they lapsed, a skipped month is free
+        series = await BatchSeries.get(series_id)
+        if series and student_id in series.left_ids:
+            continue
+        later = [enrol.session_date(b) for b in await enrol.sessions(series_id)
+                 if enrol.session_date(b) > last]
+        nxt = min(later) if later else (_as_due(last) + timedelta(days=7)).strftime("%Y-%m-%d")
+        best = nxt if best is None or nxt < best else best
+    return best
+
+
+def _due_row(led: dict, day: str, *, reason: str) -> dict:
+    sub, cfg = led["sub"], led["cfg"]
+    due = _as_due(day)
+    today = _as_due(_ist_today())
+    days_until = (due.date() - today.date()).days
+    return {
+        "subscription_id": str(sub.id),
+        "plan": sub.plan,
+        "plan_label": cfg.label,
+        # "unpaid" — classes already taken beyond what was paid for;
+        # "next_cycle" — paid up, but the seats run out at the due date;
+        # "prepay" — nothing left to spend, so a new class must be paid first.
+        "reason": reason,
+        "due_month": month_key(due),
+        "due_date": due.isoformat(),
+        "amount": cfg.monthly_fee,          # paise
+        "days_until": days_until,
+        "overdue": days_until < 0,
+        "reminder_active": days_until <= REMINDER_DAYS,
+        "classes_taken": len(led["taken"]),
+        "classes_paid": led["paid_classes"],
+        "available_classes": led["available"],
     }
 
-    now = datetime.now(timezone.utc)
-    for due in dues:
-        key = month_key(due)
-        if key in paid:
-            continue
-        days_until = (due.date() - now.date()).days
-        return {
-            "subscription_id": str(sub.id),
-            "plan": sub.plan,
-            "plan_label": cfg.label,
-            # What the schedule is counted from, and whether it is the admin's
-            # class start date or the first class attended.
-            "billing_start_at": (_aware(sub.billing_start_at) if sub.billing_start_at
-                                 else attended[0]).isoformat(),
-            "class_start_set": sub.billing_start_at is not None,
-            "due_month": key,
-            "due_date": due.isoformat(),
-            "amount": cfg.monthly_fee,          # paise
-            "days_until": days_until,
-            "overdue": days_until < 0,
-            # The pop-up/notification window: from 3 days out until it is paid.
-            "reminder_active": days_until <= REMINDER_DAYS,
-        }
+
+async def next_due(student_id: str) -> dict | None:
+    """The student's next monthly fee, or None when nothing is owed.
+
+    Owed when they have taken classes beyond what they paid for — due on the
+    first unpaid class, so it is overdue the moment that class has passed — or
+    when they are paid up exactly and still seated, due on the first class of
+    the next cycle. A student holding no seat owes nothing. This is what the
+    dashboard pop-up and the scheduler reminder read."""
+    led = await ledger(student_id)
+    if not led:
+        return None
+    taken, paid = led["taken"], led["paid_classes"]
+    if len(taken) > paid:
+        return _due_row(led, taken[paid], reason="unpaid")
+    if led["available"] == 0:
+        nxt = await _next_class_after_cycle(student_id)
+        if nxt:
+            return _due_row(led, nxt, reason="next_cycle")
+    return None
+
+
+async def payable(student_id: str) -> dict | None:
+    """What the student may pay for right now: the fee ``next_due`` reports,
+    else — when no prepaid class is left — the fee that buys their next cycle
+    (``reason="prepay"``, due today). None while classes remain prepaid."""
+    due = await next_due(student_id)
+    if due:
+        return due
+    led = await ledger(student_id)
+    if led and led["available"] <= 0:
+        return _due_row(led, _ist_today(), reason="prepay")
     return None
 
 
 async def class_block(student_id: str) -> dict | None:
-    """The overdue monthly fee that keeps this student out of a new teacher-led
-    class, or None when they may join.
-
-    A fee is only *overdue* once its due date has passed — one that is merely
-    coming up does not block. A member who never attended a class owes nothing,
-    so their first request always goes through."""
-    due = await next_due(student_id)
-    return due if due and due["overdue"] else None
+    """The fee that keeps this student out of a new teacher-led class, or None
+    when they may join. Classes are paid in advance: joining needs a prepaid
+    class still unspent, so this is exactly ``payable``."""
+    return await payable(student_id)
 
 
 def due_message(due: dict) -> str:
-    """How an unpaid monthly fee reads to the student who owes it."""
+    """How the fee standing in the way of a class reads to the student."""
+    amount = f"₹{due['amount'] / 100:,.0f}"
+    if due.get("reason") == "prepay" or not due.get("overdue"):
+        return (f"Teacher-led classes are paid monthly in advance. Please pay the monthly "
+                f"fee of {amount} to join a class.")
     when = datetime.fromisoformat(due["due_date"]).strftime("%d %b %Y")
-    return (f"Your monthly fee of ₹{due['amount'] / 100:,.0f} was due on {when}. "
-            "Please pay it before joining a class.")
+    return f"Your monthly fee of {amount} was due on {when}. Please pay it before joining a class."
+
+
+# ---------------------------------------------------------------------------
+# Alignment — every future seat stands on a paid class.
+#
+# The write paths (admin approval, admin add, the roll-forward on payment) are
+# all capped by the ledger, so no new unpaid seat can be created. This pass is
+# the backstop for everything else: seats granted before the cap existed, and a
+# monthly payment refunded after its seats were handed out. It runs on boot and
+# daily, and is idempotent — a student already aligned is left alone.
+# ---------------------------------------------------------------------------
+
+async def align_seats(student_id: str, *, dry_run: bool = False) -> list[str]:
+    """Release the student's future seats that no paid class covers, latest
+    first. Returns the class dates released (or that would be, on a dry run).
+    Past classes are never touched: they were taken, so they stay owed."""
+    from app.db.models import Batch
+    from app.shared import batch_enrolment as enrol
+
+    led = await ledger(student_id)
+    if not led or led["available"] >= 0:
+        return []
+    deficit = -led["available"]
+    if dry_run:
+        today = _ist_today()
+        future = sorted((b.date for b in await Batch.find(
+            {"is_archived": False, "student_ids": student_id}).to_list()
+            if b.date and b.date > today), reverse=True)
+        return sorted(future[:deficit])
+
+    released = await enrol.release_unpaid(student_id, deficit)
+    if not released:
+        return []
+    from app.modules.notification import service as notif
+    from app.shared.audit import log_activity
+
+    dates = sorted(enrol.session_date(b) for b in released)
+    titles = sorted({b.title for b in released})
+    await notif.notify(
+        student_id, "Class seat released — monthly fee not paid",
+        f"Your seat in {', '.join(titles)} on {', '.join(dates)} was released because it "
+        f"is not covered by a paid monthly fee (₹{led['cfg'].monthly_fee / 100:,.0f}). "
+        "Pay your monthly fee from Payments and your weekly seat continues.",
+        kind="payment", push_url="/dashboard/payments",
+    )
+    await log_activity("system", "batch.seat_released_unpaid", role="system",
+                       target_type="student", target_id=student_id,
+                       meta={"student_id": student_id, "dates": dates,
+                             "batch_ids": [str(b.id) for b in released],
+                             "classes_taken": len(led["taken"]),
+                             "classes_paid": led["paid_classes"]})
+    return dates
+
+
+async def align_all(*, dry_run: bool = False) -> dict[str, list[str]]:
+    """Run :func:`align_seats` for every student holding a future seat.
+    Returns ``{student_id: released dates}`` for the ones that changed."""
+    from app.db.models import Batch
+
+    today = _ist_today()
+    students = {sid for b in await Batch.find({"is_archived": False, "date": {"$gt": today}}).to_list()
+                for sid in b.student_ids}
+    out: dict[str, list[str]] = {}
+    for sid in sorted(students):
+        dates = await align_seats(sid, dry_run=dry_run)
+        if dates:
+            out[sid] = dates
+    return out

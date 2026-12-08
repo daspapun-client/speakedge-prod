@@ -334,3 +334,69 @@ async def test_a_course_left_is_not_re_seated_by_the_next_monthly_payment(client
     r = await client.post(f"/api/v1/teacher/batches/{ids[0]}/request-join", headers=student)
     assert r.status_code == 200, r.text
     assert (await BatchSeries.get(series_id)).left_ids == []
+
+
+async def test_a_teacher_can_only_be_linked_to_a_real_unclaimed_teacher_login(client):
+    """Reported bug: a teacher's classes were on a record whose login name had a
+    typo ('Paharijharna' for 'Psharijharna'), so she signed in to an empty
+    duplicate and none of her classes showed. The link is now checked."""
+    admin = await _admin_headers(client)
+    await _weekly_course(weeks=1)
+    t = await Teacher.find_one(Teacher.teacher_id == "TCH-26-AAA111")
+    dup = Teacher(name="Rahul S", phone="1", whatsapp="1", email="r2@speakedge.in", city="x",
+                  qualification="x", cefr_level="C1", username="rahul.real")
+    await dup.insert()
+    await User(username="rahul.real", password_hash=hash_password("Teacher@123"),
+               role=Role.teacher, full_name="Rahul Sen").insert()
+
+    r = await client.patch(f"/api/v1/teacher/{t.id}", json={"username": "rahul.typo"}, headers=admin)
+    assert r.status_code == 422, r.text
+    r = await client.patch(f"/api/v1/teacher/{t.id}", json={"username": STUDENT}, headers=admin)
+    assert r.status_code == 422  # not a teacher login
+    r = await client.post(f"/api/v1/teacher/{t.id}/approve", json={"username": "rahul.real"}, headers=admin)
+    assert r.status_code == 409  # already linked to the duplicate
+    assert (await Teacher.get(t.id)).username is None
+
+    dup.archive("admin", "duplicate")
+    await dup.save()
+    r = await client.patch(f"/api/v1/teacher/{t.id}", json={"username": "rahul.real"}, headers=admin)
+    assert r.status_code == 200, r.text
+
+
+def _application(username: str, **kw) -> dict:
+    return {"name": "Jharna", "phone": "9474400000", "whatsapp": "9474400000",
+            "email": "jharna@example.com", "city": "Kolkata", "qualification": "MA",
+            "cefr_level": "C1", "username": username, "password": "Teacher@123", **kw}
+
+
+async def test_one_person_cannot_end_up_with_two_teacher_records(client):
+    r = await client.post("/api/v1/teacher/apply", json=_application("jharna1"))
+    assert r.status_code == 200, r.text
+    for dup in ({"email": "JHARNA@example.com", "phone": "1112223334"},  # same email, any case
+                {"email": "other@example.com"}):                          # same phone
+        r = await client.post("/api/v1/teacher/apply", json=_application("jharna2", **dup))
+        assert r.status_code == 409, r.text
+    assert await Teacher.find(Teacher.is_archived == False).count() == 1  # noqa: E712
+
+
+async def test_classes_are_only_assigned_to_a_teacher_who_can_sign_in(client):
+    from app.shared.teacher_login import unreachable_teachers
+    admin = await _admin_headers(client)
+    series_id, ids = await _weekly_course(weeks=2)   # its teacher has no login linked
+    t = await Teacher.find_one(Teacher.teacher_id == "TCH-26-AAA111")
+    body = {"teacher_id": str(t.id), "title": "New Course", "frequency": "weekly",
+            "start_date": "2027-01-04", "end_date": "2027-01-25"}
+
+    r = await client.post("/api/v1/teacher/batches", json=body, headers=admin)
+    assert r.status_code == 422 and "no login" in r.text, r.text
+    # …and the existing unreachable classes are reported to admin.
+    found = await unreachable_teachers()
+    assert [(str(x.id), n) for x, _, n in found] == [(str(t.id), 2)]
+
+    await User(username="rahul", password_hash=hash_password("Teacher@123"),
+               role=Role.teacher, full_name="Rahul Sen").insert()
+    r = await client.patch(f"/api/v1/teacher/{t.id}", json={"username": "rahul"}, headers=admin)
+    assert r.status_code == 200, r.text
+    r = await client.post("/api/v1/teacher/batches", json=body, headers=admin)
+    assert r.status_code == 200, r.text
+    assert await unreachable_teachers() == []

@@ -17,6 +17,7 @@ from app.modules.exams import service as exam_slots
 from app.modules.orientation import service as orientation_slots
 from app.modules.notification import service as notif
 from app.modules.payments import monthly
+from app.shared.teacher_login import unreachable_teachers
 from app.shared.attendance import (
     expire_unconfirmed_attendance,
     send_attendance_confirmation_requests,
@@ -274,10 +275,10 @@ async def send_subscription_expiry_reminders() -> None:
 async def send_monthly_payment_reminders() -> None:
     """Notify 3 days before each monthly fee falls due (and once it is overdue).
 
-    Only months the student attended a class in are owed — see
-    payments/monthly.py. Deduped per due month via
-    Subscription.monthly_reminders_sent so one notification is raised per month;
-    the dashboard pop-up is what keeps nagging until the payment lands.
+    What is owed comes from the prepaid class ledger (payments/monthly.py).
+    Deduped per due *date* via Subscription.monthly_reminders_sent — two prepaid
+    cycles can fall due in one calendar month — so one notification is raised
+    per fee; the dashboard pop-up is what keeps nagging until the payment lands.
     """
     subs = await Subscription.find(Subscription.is_active == True).to_list()  # noqa: E712
     sent = 0
@@ -285,58 +286,32 @@ async def send_monthly_payment_reminders() -> None:
         due = await monthly.next_due(sub.student_id)
         if not due or not due["reminder_active"]:
             continue
-        if due["due_month"] in sub.monthly_reminders_sent:
+        key = due["due_date"][:10]
+        if key in sub.monthly_reminders_sent:
             continue
         amount = due["amount"] / 100
         when = datetime.fromisoformat(due["due_date"])
         await notif.notify(
             sub.student_id,
             "Monthly payment due" if not due["overdue"] else "Monthly payment overdue",
-            f"Your {due['plan_label']} monthly fee of ₹{amount:,.0f} is due on "
-            f"{when:%d %b %Y}. Pay now to keep your classes running without interruption.",
+            f"Your {due['plan_label']} monthly fee of ₹{amount:,.0f} "
+            f"{'was' if due['overdue'] else 'is'} due on {when:%d %b %Y}"
+            + (f" — you have taken {due['classes_taken'] - due['classes_paid']} class(es) "
+               "beyond what is paid for" if due["reason"] == "unpaid" else "")
+            + ". Pay now to keep your classes running without interruption.",
             kind="payment", push_url="/dashboard/payments",
         )
-        sub.monthly_reminders_sent.append(due["due_month"])
+        sub.monthly_reminders_sent.append(key)
         await sub.save()
         sent += 1
     if sent:
         log.info("Sent %s monthly payment reminders", sent)
 
 
-MONTHLY_REMINDER_TITLES = ("Monthly payment due", "Monthly payment overdue")
-
-
-async def withdraw_unowed_monthly_reminders() -> int:
-    """Monthly fees are owed only for months the student attended a class
-    (payments/monthly.py), but reminders went out before that rule — to members
-    who never attended one. Forget the reminded months that are not owed, and
-    when none of a student's reminders was for an owed month, archive those
-    notifications too so the bell stops asking for money. Idempotent."""
-    withdrawn = 0
-    for sub in await Subscription.find({"is_active": True, "monthly_reminders_sent": {"$ne": []}}).to_list():
-        attended = await monthly.attended_dates(sub.student_id)
-        owed = {monthly.month_key(d) for d in monthly.owed_due_dates(sub, attended)}
-        keep = [m for m in sub.monthly_reminders_sent if m in owed]
-        if keep == sub.monthly_reminders_sent:
-            continue
-        if not keep:
-            for n in await Notification.find({
-                "recipient": sub.student_id, "title": {"$in": list(MONTHLY_REMINDER_TITLES)},
-                "is_archived": False,
-            }).to_list():
-                n.archive("system", "monthly fee not owed: no class attended that month")
-                await n.save()
-                withdrawn += 1
-        sub.monthly_reminders_sent = keep
-        await sub.save()
-    return withdrawn
-
-
 async def retrofit_attendance_billing() -> None:
-    """Bring data written before pay and fees followed attendance into line:
-    teacher pay with no class behind it, and monthly-fee reminders for months
-    the student never attended. Both passes are idempotent, so this runs on
-    every boot and a deploy corrects existing users with no manual step."""
+    """Bring data written before teacher pay followed attendance into line:
+    pay with no class behind it. Idempotent, so this runs on every boot and a
+    deploy corrects existing users with no manual step."""
     from app.db.fix_phantom_remuneration import void_phantom_remuneration
 
     try:
@@ -345,12 +320,24 @@ async def retrofit_attendance_billing() -> None:
             log.info("teacher pay retrofit: %s", out)
     except Exception:  # pragma: no cover - a scheduler pass must never die
         log.exception("teacher pay retrofit failed")
+
+
+async def align_unpaid_seats() -> None:
+    """Every future teacher-led seat must stand on a paid class — release the
+    ones that don't (payments/monthly.py ``align_seats``). The write paths are
+    already capped; this is the backstop for seats granted before that, and for
+    a monthly payment refunded after its seats were handed out. Then remind
+    whoever now owes, so the release and the request to pay land together."""
     try:
-        withdrawn = await withdraw_unowed_monthly_reminders()
-        if withdrawn:
-            log.info("withdrew %s monthly-fee reminder(s) for months not attended", withdrawn)
+        released = await monthly.align_all()
+        if released:
+            log.info("Released unpaid class seats: %s", released)
+    except Exception:  # pragma: no cover - a scheduler pass must never die
+        log.exception("unpaid seat alignment failed")
+    try:
+        await send_monthly_payment_reminders()
     except Exception:  # pragma: no cover
-        log.exception("monthly reminder retrofit failed")
+        log.exception("monthly reminder pass failed")
 
 
 async def apply_plan_changes() -> None:
@@ -384,6 +371,19 @@ async def roll_weekly_slots() -> None:
                      name, result["created"], result["purged"], result["rules"])
 
 
+async def warn_unreachable_teachers() -> None:
+    """Tell admins about any teacher with upcoming classes and no working
+    login. Those classes are invisible to the teacher, so no meeting link is
+    set and students cannot enter — it must never go unnoticed for weeks."""
+    for t, problem, upcoming in await unreachable_teachers():
+        log.warning("Teacher %s unreachable: %s (%s upcoming classes)", t.id, problem, upcoming)
+        await notif.notify_all(
+            ["admins"], "Teacher cannot see their classes",
+            f"{problem}, but {upcoming} upcoming class(es) are assigned to them. "
+            "They cannot see these classes or share a meeting link. "
+            "Fix the login at Admin → Teachers.", "warning")
+
+
 def start_scheduler() -> None:
     if scheduler.running:
         return
@@ -414,8 +414,15 @@ def start_scheduler() -> None:
     scheduler.add_job(apply_plan_changes, "interval", hours=1,
                       next_run_time=datetime.now(timezone.utc),
                       id="plan_changes", replace_existing=True)
+    scheduler.add_job(warn_unreachable_teachers, "interval", hours=24,
+                      id="unreachable_teachers", replace_existing=True,
+                      next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2))
     scheduler.add_job(roll_weekly_slots, "interval", hours=6,
                       id="weekly_slot_roll", replace_existing=True)
+    # On boot (so a deploy aligns existing data) and every 6 hours after.
+    scheduler.add_job(align_unpaid_seats, "interval", hours=6,
+                      next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),
+                      id="align_unpaid_seats", replace_existing=True)
     # One pass on boot: existing data is corrected on deploy.
     scheduler.add_job(retrofit_attendance_billing, "date",
                       run_date=datetime.now(timezone.utc),

@@ -16,6 +16,7 @@ import {
   StudentEnrolledBatchCard,
 } from '@/features/batch/shared';
 import { todayIsoIST } from '@/lib/datetime';
+import { startMonthlyCheckout } from '@/features/payments/checkout';
 import { BatchShareButton } from '@/features/batch/BatchShareButton';
 import { MemberList, type MemberCard } from './MemberList';
 
@@ -44,6 +45,8 @@ interface Batch {
   sessions_per_cycle?: number;
   meeting_active: boolean;
   meeting_url?: string | null;
+  /** The teacher has set a meeting room for this sitting (members only). */
+  has_meeting_link?: boolean;
   member_count?: number;
   attendance_submitted_dates?: string[];
 }
@@ -56,7 +59,9 @@ interface BrowseBatches {
   included: boolean;
   can_join: boolean;
   /** An overdue monthly fee — joining a class is refused until it is paid. */
-  fee_due?: { due_date: string; amount: number } | null;
+  /** The monthly fee to pay before joining: classes are prepaid, so this is
+   *  set whenever no paid class is left (`reason: 'prepay'`) or one is owed. */
+  fee_due?: { due_date: string; amount: number; overdue: boolean; reason?: string } | null;
   /** Consecutive weekly classes one request (and one monthly fee) covers. */
   sessions_per_cycle?: number;
 }
@@ -682,26 +687,35 @@ function BatchCard({ b, atCap, capNote, onJoin, joining, onWithdraw, withdrawing
   );
 }
 
-/** One per course (on its first upcoming sitting): leaving releases every
- *  upcoming class of that course and frees the plan slot for another batch. */
+/** On every enrolled class card. A seat is held for the whole course, so
+ *  leaving from any of its dates releases all of them (and says so) and frees
+ *  the plan slot for another batch. */
 function LeaveCourseBar({ b, onLeave, leaving }: { b: Batch; onLeave: (id: string) => void; leaving: boolean }) {
+  const name = b.series_title || b.title;
+  const dates = (b.my_session_dates ?? []).map((d) => shortDate(d));
+  const covers = dates.length > 1 ? `your ${dates.length} classes (${dates.join(', ')})` : 'this class';
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm">
       <span className="min-w-0 text-slate-600">
-        Want a different slot? Leave <span className="font-semibold text-slate-800">{b.series_title || b.title}</span> to join another batch.
+        Want a different slot? Leaving releases {covers} so you can join another batch.
       </span>
       <button
         type="button"
         className="btn-ghost shrink-0 py-1.5 text-sm text-red-600"
         disabled={leaving}
         onClick={() => {
-          if (window.confirm(`Leave "${b.series_title || b.title}"? Your upcoming classes in this batch will be released.`)) onLeave(b.id);
+          if (window.confirm(`Leave "${name}"? This releases ${covers}.`)) onLeave(b.id);
         }}
       >
         {leaving ? 'Leaving…' : 'Leave batch'}
       </button>
     </div>
   );
+}
+
+function shortDate(iso: string) {
+  const [y, m, d] = iso.slice(0, 10).split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 }
 
 function filterLabel(f: BatchFilter, count?: number, mobile = false) {
@@ -745,6 +759,14 @@ export function BatchesPage() {
     onError: (e: Error) => alert(e.message),
   });
 
+  const payFee = useMutation({
+    mutationFn: () => startMonthlyCheckout(),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ['browse-batches'] });
+      qc.invalidateQueries({ queryKey: ['monthly-due'] });
+    },
+  });
+
   const batches = data?.batches ?? [];
   const limit = data?.batch_limit ?? 0;
   const used = data?.batches_used ?? 0;
@@ -759,9 +781,18 @@ export function BatchesPage() {
   const atCap = planCap || !!feeDue;
   const capNote = feeDue ? (
     <>
-      Your monthly fee of ₹{(feeDue.amount / 100).toLocaleString('en-IN')} was due on{' '}
-      {new Date(feeDue.due_date).toLocaleDateString()} —{' '}
-      <Link to="/dashboard/payments" className="font-semibold text-brand underline">pay it to join a class</Link>
+      {feeDue.overdue
+        ? <>Your monthly fee of ₹{(feeDue.amount / 100).toLocaleString('en-IN')} was due on{' '}
+            {new Date(feeDue.due_date).toLocaleDateString()} —{' '}</>
+        : <>Teacher-led classes are paid monthly in advance — </>}
+      <button
+        type="button"
+        className="font-semibold text-brand underline disabled:opacity-60"
+        disabled={payFee.isPending}
+        onClick={() => payFee.mutate()}
+      >
+        {payFee.isPending ? 'Opening payment…' : `pay ₹${(feeDue.amount / 100).toLocaleString('en-IN')} to join a class`}
+      </button>
     </>
   ) : included ? (
     'Plan limit reached — leave a batch to join another'
@@ -791,13 +822,6 @@ export function BatchesPage() {
 
   const enrolledActive = useMemo(() => enrolled.filter((b) => batchPeriod(b) !== 'past'), [enrolled]);
   const enrolledPast = useMemo(() => enrolled.filter((b) => batchPeriod(b) === 'past'), [enrolled]);
-  // The sitting that carries each course's Leave button — its first upcoming one.
-  const leaveIds = useMemo(() => {
-    const seen = new Map<string, string>();
-    [...enrolledActive].sort((a, b) => batchSortDate(a).localeCompare(batchSortDate(b)))
-      .forEach((b) => { if (!seen.has(courseKey(b))) seen.set(courseKey(b), b.id); });
-    return new Set(seen.values());
-  }, [enrolledActive]);
 
   const upcomingBrowsable = useMemo(
     () => browsable.filter((b) => isBatchBrowsable(b)),
@@ -1029,8 +1053,10 @@ export function BatchesPage() {
                           </div>
                         </div>
                       </button>
-                      {live && b.meeting_url && (
-                        <div className="border-t border-slate-100 px-4 pb-4">
+                      <div className="space-y-2 border-t border-slate-100 px-4 py-3">
+                        {/* Always say how to enter the class — a card with no
+                            button left students unsure whether they could. */}
+                        {live && b.meeting_url ? (
                           <a
                             className="btn-gold flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-semibold shadow-sm active:scale-[0.98]"
                             href={b.meeting_url}
@@ -1039,11 +1065,19 @@ export function BatchesPage() {
                           >
                             <Video size={16} /> Join live session
                           </a>
-                        </div>
-                      )}
+                        ) : (
+                          <p className="flex items-center justify-center gap-1.5 rounded-xl bg-slate-50 px-3 py-2 text-center text-xs font-medium text-slate-500 ring-1 ring-slate-200/60">
+                            <Video size={13} className="shrink-0" />
+                            {b.has_meeting_link === false
+                              ? 'Your teacher has not shared the meeting link yet'
+                              : 'Join button appears here at class time'}
+                          </p>
+                        )}
+                        {/* Leave sits on the card itself, not behind "Chat & roster". */}
+                        <LeaveCourseBar b={b} onLeave={leave.mutate} leaving={leave.isPending} />
+                      </div>
                       {expanded && (
                         <div className="space-y-2 border-t border-slate-100 px-3 pb-3 pt-1">
-                          {leaveIds.has(b.id) && <LeaveCourseBar b={b} onLeave={leave.mutate} leaving={leave.isPending} />}
                           <StudentEnrolledBatchCard batch={b} />
                         </div>
                       )}
@@ -1177,7 +1211,9 @@ export function BatchesPage() {
                   : inviteBatch.status === 'pending'
                     ? 'Your join request is awaiting admin approval.'
                     : feeDue
-                      ? 'Your monthly fee is overdue — pay it to join this batch.'
+                      ? (feeDue.overdue
+                        ? 'Your monthly fee is overdue — pay it to join this batch.'
+                        : 'Teacher-led classes are paid monthly in advance — pay the monthly fee to join this batch.')
                     : !included
                       ? 'Teacher-led classes are not included in your plan — upgrade to join this batch.'
                       : atCap
@@ -1234,7 +1270,7 @@ export function BatchesPage() {
           <div className="space-y-6">
             {enrolledActive.map((b) => (
               <div key={b.id} className="space-y-2">
-                {leaveIds.has(b.id) && <LeaveCourseBar b={b} onLeave={leave.mutate} leaving={leave.isPending} />}
+                <LeaveCourseBar b={b} onLeave={leave.mutate} leaving={leave.isPending} />
                 <StudentEnrolledBatchCard batch={b} />
               </div>
             ))}

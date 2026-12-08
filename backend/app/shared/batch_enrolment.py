@@ -114,38 +114,67 @@ async def withdraw(series_id: str, student_id: str) -> list[Batch]:
     return touched
 
 
-async def decide(series_id: str, student_id: str, *, approve: bool) -> list[Batch]:
-    """Apply the admin's one decision to every session the request covers."""
+async def decide(series_id: str, student_id: str, *, approve: bool,
+                 budget: int | None = None) -> list[Batch]:
+    """Apply the admin's one decision to every session the request covers.
+
+    ``budget`` caps how many sittings an approval may seat — the prepaid
+    classes the student has left (payments/monthly.py). The earliest sittings
+    are seated; the rest of the request is dropped, and the next monthly fee
+    rolls the seat forward onto them (:func:`extend`). Returns the sittings the
+    student was seated on (approve) or taken off the queue of (reject)."""
     touched = []
     for b in await sessions(series_id):
         if student_id not in b.pending_ids:
             continue
         b.pending_ids.remove(student_id)
-        if approve and student_id not in b.student_ids:
+        seat = approve and (budget is None or len(touched) < budget)
+        if seat and student_id not in b.student_ids:
             b.student_ids.append(student_id)
         b.touch()
         await b.save()
-        touched.append(b)
+        if seat or not approve:
+            touched.append(b)
     if approve and touched:
         await _mark_left(series_id, student_id, False)
     return touched
 
 
-async def top_up(series_id: str, student_id: str) -> list[Batch]:
+async def release_unpaid(student_id: str, count: int) -> list[Batch]:
+    """Take the student off their ``count`` latest *future* sittings — seats
+    held beyond what their monthly fees paid for. Past sittings and today's are
+    left alone (history, and a class that may already be under way); the course
+    is not marked as left, so paying the fee seats them straight back
+    (:func:`extend`)."""
+    today = _today()
+    rows = await Batch.find({"is_archived": False, "student_ids": student_id}).to_list()
+    future = sorted((b for b in rows if b.date and b.date > today),
+                    key=session_date, reverse=True)
+    out = []
+    for b in future[:max(0, count)]:
+        b.student_ids.remove(student_id)
+        b.touch()
+        await b.save()
+        out.append(b)
+    return out
+
+
+async def top_up(series_id: str, student_id: str, cap: int | None = None) -> list[Batch]:
     """Seat the student in upcoming sittings until they hold a full cycle.
 
     The unit of enrolment is the cycle one monthly fee buys, never a single
     sitting — so this is what an admin adding somebody to a course does, and
     what a settled monthly payment does. Additive and idempotent: a student
     already holding a full cycle of upcoming classes gains nothing, so a re-run
-    or a duplicate webhook cannot over-enrol them.
+    or a duplicate webhook cannot over-enrol them. ``cap`` limits how many
+    seats this call may add (the prepaid classes the student has left).
     """
     await _mark_left(series_id, student_id, False)
     rows = upcoming(await sessions(series_id))
     held = sum(1 for b in rows if student_id in b.student_ids)
     touched = []
     for b in rows:
-        if held >= SESSIONS_PER_CYCLE:
+        if held >= SESSIONS_PER_CYCLE or (cap is not None and len(touched) >= cap):
             break
         if student_id in b.student_ids:
             continue
@@ -186,7 +215,7 @@ def enrolled_dates(rows: list[Batch], student_id: str) -> list[str]:
     return [session_date(b) for b in upcoming(rows) if student_id in b.student_ids]
 
 
-async def extend(student_id: str) -> dict[str, int]:
+async def extend(student_id: str, budget: int | None = None) -> dict[str, int]:
     """Top every course the student holds a seat in back up to a full cycle.
 
     Called when a monthly fee settles: the classes it buys are the next
@@ -195,6 +224,10 @@ async def extend(student_id: str) -> dict[str, int]:
 
     A course the student left (or was removed from) is skipped: its past
     sittings still list them as history, but they are no longer enrolled.
+
+    ``budget`` is the prepaid classes the student has unspent after this
+    payment (payments/monthly.py ledger). No seat is added beyond it, so a fee
+    that settles classes already taken unpaid buys no new ones.
 
     Returns ``{series_id: sessions_added}`` for the ones that grew.
     """
@@ -205,7 +238,11 @@ async def extend(student_id: str) -> dict[str, int]:
         series = await BatchSeries.get(series_id)
         if series and student_id in series.left_ids:
             continue
-        n = len(await top_up(series_id, student_id))
+        if budget is not None and budget <= 0:
+            break
+        n = len(await top_up(series_id, student_id, cap=budget))
         if n:
             added[series_id] = n
+            if budget is not None:
+                budget -= n
     return added

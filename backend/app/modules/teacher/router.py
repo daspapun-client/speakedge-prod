@@ -4,6 +4,7 @@ ticks, pending admin verification) -> remuneration -> payment confirmation
 -> auto review requests -> ratings."""
 import calendar
 import json
+import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
 
@@ -18,6 +19,7 @@ from app.core.rbac import (
 )
 from app.shared import batch_enrolment as enrol
 from app.shared.access import require_unlocked_teacher_student
+from app.shared.teacher_login import login_problem
 from app.core.security import MIN_PASSWORD_LENGTH, Role, decode_token
 from app.db.base import utcnow
 from app.db.models import (
@@ -103,7 +105,7 @@ async def _assert_manages(batch: Batch, user: CurrentUser) -> None:
     """Admin manages any batch; a teacher manages only batches assigned to them."""
     if user.role in (Role.admin, Role.super_admin):
         return
-    t = await Teacher.find_one(Teacher.username == user.subject)
+    t = await Teacher.find_one(Teacher.username == user.subject, Teacher.is_archived == False)  # noqa: E712
     if not t or batch.teacher_id != str(t.id):
         raise ForbiddenError("This batch is not assigned to you")
 
@@ -116,7 +118,7 @@ def _teacher_id() -> str:
 
 async def _own_teacher(user: CurrentUser) -> Teacher:
     """Resolve the Teacher record for the logged-in teacher user."""
-    t = await Teacher.find_one(Teacher.username == user.subject)
+    t = await Teacher.find_one(Teacher.username == user.subject, Teacher.is_archived == False)  # noqa: E712
     if not t:
         raise NotFoundError("No teacher profile linked to this account")
     return t
@@ -178,6 +180,18 @@ async def apply(body: TeacherApplication):
         raise ValidationAppError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
     if await User.find_one(User.username == username):
         raise ConflictError("That username is already taken. Please choose another.")
+    # One person, one teacher record: a second application from the same email
+    # or phone used to create a duplicate, and classes assigned to one copy were
+    # invisible from the other's login.
+    if await Teacher.find_one(
+        {"is_archived": False, "$or": [
+            {"email": {"$regex": f"^{re.escape(str(body.email).strip())}$", "$options": "i"}},
+            {"phone": body.phone.strip()},
+        ]}
+    ):
+        raise ConflictError(
+            "A teacher application with this email or phone number already exists. "
+            "Please sign in with your existing login, or contact support.")
 
     profile = body.model_dump(exclude={"username", "password"})
     t = Teacher(**profile, username=username)
@@ -243,6 +257,34 @@ async def directory():
     ])
 
 
+async def _check_login_link(username: str, teacher_id: str) -> None:
+    """A teacher's dashboard is found by ``Teacher.username == <login>``, so the
+    link must name a real teacher login that no other teacher already holds.
+    A free-text typo here once left a teacher's 288 classes on a record nobody
+    could sign in to, while she landed on an empty duplicate."""
+    u = await User.find_one(User.username == username)
+    if not u or u.role != Role.teacher:
+        raise ValidationAppError(
+            f"No teacher login named '{username}' exists — check the spelling.")
+    other = await Teacher.find_one(Teacher.username == username,
+                                   Teacher.is_archived == False)  # noqa: E712
+    if other and str(other.id) != teacher_id:
+        raise ConflictError(
+            f"The login '{username}' is already linked to teacher {other.name}.")
+
+
+async def _assert_teacher_reachable(teacher_id: str) -> None:
+    """Refuse to assign classes to a teacher who cannot sign in to see them."""
+    t = await Teacher.get(teacher_id) if teacher_id else None
+    if not t:
+        raise ValidationAppError("Select a teacher for this batch.")
+    problem = await login_problem(t)
+    if problem:
+        raise ValidationAppError(
+            f"{problem}, so they would never see this class. "
+            "Fix their login at Admin → Teachers first.")
+
+
 class ApproveBody(BaseModel):
     username: str | None = None  # link an existing teacher login (User.username)
     public_visible: bool = True
@@ -259,6 +301,8 @@ async def approve(teacher_id: str, body: ApproveBody | None = None,
     if not t.teacher_id:
         t.teacher_id = _teacher_id()
     if body:
+        if body.username and body.username != t.username:
+            await _check_login_link(body.username, teacher_id)
         t.username = body.username or t.username
         t.public_visible = body.public_visible
     await t.save()
@@ -300,6 +344,8 @@ async def admin_update(teacher_id: str, body: TeacherUpdate,
     if not t:
         raise NotFoundError("Teacher not found")
     fields = body.model_dump(exclude_none=True)
+    if fields.get("username") and fields["username"] != t.username:
+        await _check_login_link(fields["username"], teacher_id)
     for k, v in fields.items():
         setattr(t, k, v)
     t.touch()
@@ -310,6 +356,30 @@ async def admin_update(teacher_id: str, body: TeacherUpdate,
         [t.username, "admins"], "Teacher Profile Updated",
         f"{t.name}'s teacher profile was updated by an admin.", "info")
     return ok(t.model_dump(mode="json"))
+
+
+@router.delete("/{teacher_id}")
+async def delete_teacher(teacher_id: str, admin: CurrentUser = Depends(require_admin)):
+    """Soft-delete. The row stays (no 60-day purge) so classes, attendance,
+    pay and reviews keep resolving this teacher's name. The login is turned
+    off. Batches, rosters and payments are not touched."""
+    t = await Teacher.get(teacher_id)
+    if not t or t.is_archived:
+        raise NotFoundError("Teacher not found")
+    t.archive(admin.subject, "deleted by admin")
+    t.auto_delete_at = None
+    t.public_visible = False
+    await t.save()
+    if t.username:
+        u = await User.find_one(User.username == t.username, User.role == Role.teacher)
+        if u and u.is_active:
+            u.is_active = False
+            u.touch()
+            await u.save()
+    await log_activity(admin.subject, "teacher.delete", role=admin.role.value,
+                       target_type="teacher", target_id=teacher_id,
+                       meta={"name": t.name, "teacher_id": t.teacher_id})
+    return ok({"id": teacher_id}, "Teacher deleted")
 
 
 @router.get("/{teacher_id}/profile")
@@ -685,6 +755,7 @@ async def create_batch(body: BatchBody, admin: CurrentUser = Depends(require_adm
     per class date in the range at the chosen cadence. Each sub-batch owns its
     teacher, roster, meeting link, cost and analytics; the parent only groups them
     and holds the schedule window."""
+    await _assert_teacher_reachable(body.teacher_id)
     dates = _class_dates(body.frequency, body.start_date, body.end_date)
     series = BatchSeries(title=body.title, frequency=body.frequency,
                          start_date=body.start_date, end_date=body.end_date,
@@ -736,6 +807,8 @@ async def update_batch(batch_id: str, body: BatchUpdate,
     if not batch:
         raise NotFoundError("Batch not found")
     fields = body.model_dump(exclude_none=True)
+    if fields.get("teacher_id") and fields["teacher_id"] != batch.teacher_id:
+        await _assert_teacher_reachable(fields["teacher_id"])
     if "date" in fields:
         batch.day_of_week = None
     for k, v in fields.items():
@@ -891,6 +964,18 @@ class AssignStudents(BaseModel):
     student_ids: list[str]
 
 
+async def _paid_classes_left(student_id: str) -> int | None:
+    """Prepaid teacher-led classes the student has not used (None = their plan
+    has no monthly fee). Every way onto a roster is capped by it, so a seat
+    always stands on a paid class — see payments/monthly.py."""
+    return await monthly.available_classes(student_id)
+
+
+def _no_paid_classes(student_id: str) -> str:
+    return (f"{student_id} has no paid teacher-led classes left. Record their monthly fee "
+            "first (student profile → Monthly fee → Record monthly fee), then enrol them.")
+
+
 @router.post("/batches/{batch_id}/students")
 async def assign_students(batch_id: str, body: AssignStudents,
                           admin: CurrentUser = Depends(require_admin)):
@@ -898,21 +983,32 @@ async def assign_students(batch_id: str, body: AssignStudents,
     if not batch:
         raise NotFoundError("Batch not found")
     added: list[str] = []
+    refused: list[str] = []
+    budgets: dict[str, int | None] = {}
     for sid in body.student_ids:
         if sid not in batch.student_ids:
+            budget = await _paid_classes_left(sid)
+            if budget is not None and budget <= 0:
+                refused.append(sid)  # a seat must stand on a paid class
+                continue
+            budgets[sid] = budget
             batch.student_ids.append(sid)
             added.append(sid)
         if sid in batch.pending_ids:
             batch.pending_ids.remove(sid)
+    if refused and not added:
+        raise ConflictError(_no_paid_classes(", ".join(refused)))
     batch.touch()
     await batch.save()
     # A seat is sold by the cycle one monthly fee buys, not by the sitting, so
     # adding a student to one date of a course enrols them for the next
-    # SESSIONS_PER_CYCLE classes — exactly what an approved join request does.
+    # SESSIONS_PER_CYCLE classes — exactly what an approved join request does —
+    # as far as their prepaid classes reach.
     sessions = 1
     if batch.series_id:
         for sid in added:
-            n = len(await enrol.top_up(batch.series_id, sid)) + 1  # + the one added above
+            cap = None if budgets[sid] is None else budgets[sid] - 1  # - the one added above
+            n = len(await enrol.top_up(batch.series_id, sid, cap=cap)) + 1
             sessions = max(sessions, min(n, enrol.SESSIONS_PER_CYCLE))
         batch = await Batch.get(batch_id) or batch  # top_up saved its own copies
     if added:
@@ -929,7 +1025,8 @@ async def assign_students(batch_id: str, body: AssignStudents,
         await _notify_batch(batch, "Batch Roster Updated",
                             f"{len(added)} student(s) were added to \"{batch.title}\".",
                             "info", include_students=False)
-    return ok(batch.model_dump(mode="json"))
+    return ok({**batch.model_dump(mode="json"), "refused_unpaid": refused},
+              _no_paid_classes(", ".join(refused)) if refused else "Students added")
 
 
 # --------------------------------------------------------------------------
@@ -1123,10 +1220,17 @@ async def approve_join(batch_id: str, body: MemberRef,
     batch = await Batch.get(batch_id)
     if not batch:
         raise NotFoundError("Batch not found")
+    # A seat must stand on a paid class: approval is refused outright when the
+    # student has none left, and otherwise seats only as many sittings as they
+    # have paid for (the next monthly fee rolls the seat on from there).
+    budget = await _paid_classes_left(body.student_id)
+    if budget is not None and budget <= 0:
+        raise ConflictError(_no_paid_classes(body.student_id))
     # One decision, applied across the cycle the student asked for — they are
     # enrolled for those consecutive classes and do not request again weekly.
     if batch.series_id:
-        covered = await enrol.decide(batch.series_id, body.student_id, approve=True)
+        covered = await enrol.decide(batch.series_id, body.student_id, approve=True,
+                                     budget=budget)
         if not covered:
             raise NotFoundError("No such pending request")
         # enrol.decide saved its own copies — take the fresh one back.
@@ -1234,6 +1338,9 @@ async def browse_batches(user: CurrentUser = Depends(require_unlocked_teacher_st
             "status": "member" if member else ("pending" if user.subject in b.pending_ids else "none"),
             "meeting_active": active,
             "meeting_url": b.meeting_url if (member and active) else None,
+            # Whether the teacher has set a room at all — so an enrolled card
+            # can say "link not shared yet" instead of silently showing nothing.
+            "has_meeting_link": bool(member and b.meeting_url),
             "member_count": len(b.student_ids),
             "attendance_submitted_dates": sorted(set(att_dates.get(str(b.id), []))),
         })
@@ -1403,7 +1510,7 @@ async def _can_access_batch(batch: Batch, user: CurrentUser) -> bool:
     if user.role == Role.student and user.subject in batch.student_ids:
         return True
     if user.role == Role.teacher:
-        t = await Teacher.find_one(Teacher.username == user.subject)
+        t = await Teacher.find_one(Teacher.username == user.subject, Teacher.is_archived == False)  # noqa: E712
         return bool(t and batch.teacher_id == str(t.id))
     return False
 
@@ -1419,7 +1526,7 @@ async def _accessible_batch(batch_id: str, user: CurrentUser) -> Batch:
 
 async def _batch_sender_name(batch: Batch, user: CurrentUser) -> str:
     if user.role == Role.teacher:
-        t = await Teacher.find_one(Teacher.username == user.subject)
+        t = await Teacher.find_one(Teacher.username == user.subject, Teacher.is_archived == False)  # noqa: E712
         return t.name if t else user.subject
     profile = await CommunityProfile.find_one(
         CommunityProfile.student_id == user.subject, CommunityProfile.is_archived == False  # noqa: E712
@@ -1554,16 +1661,17 @@ async def batch_chat_ws(ws: WebSocket, batch_id: str, token: str = Query(...)):
 
 
 async def _with_fee_due(rows: list[dict], seen: dict[str, dict | None] | None = None) -> list[dict]:
-    """Hang each student's next unpaid monthly fee (`fee_due`, or None) off a
-    join-request row — admin decides the request, so admin has to see whether
-    the student owes and since when. Admin views only: a teacher sees the queue
+    """Hang the monthly fee standing between each student and a new class
+    (`fee_due`, or None) off a join-request row — owed, or the advance fee when
+    no prepaid class is left (`monthly.payable`). Admin decides the request, so
+    admin has to see whether approving it means seats nobody paid for. Admin views only: a teacher sees the queue
     but not a student's payment standing. `seen` spares a repeat lookup for a
     student pending on several sittings of one course."""
     seen = {} if seen is None else seen
     for row in rows:
         sid = row["student_id"]
         if sid not in seen:
-            seen[sid] = await monthly.next_due(sid)
+            seen[sid] = await monthly.payable(sid)
         row["fee_due"] = seen[sid]
     return rows
 

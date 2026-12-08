@@ -16,6 +16,7 @@ from app.core.security import Role, hash_password
 from app.db.models import (
     ActivationCode,
     Attendance,
+    Batch,
     BookOrder,
     BookProduct,
     CodeStatus,
@@ -243,25 +244,30 @@ async def test_prepaid_first_month_is_not_billed_again(client):
     cfg = await _silver(client)
     student = await _student_headers(client)
 
-    # Started 40 days ago with a class attended in each month so far.
+    # A month in: two classes behind them, two to come — the four the
+    # checkout's first month paid for.
+    from app.shared import batch_enrolment as enrol
     started = datetime.now(timezone.utc) - timedelta(days=40)
     await Subscription(
         student_id=STUDENT, plan="Silver", started_at=started, billing_start_at=started,
         expires_at=started + timedelta(days=365), is_active=True,
         first_month_included=True,
     ).insert()
-    for days_ago in (40, 5):
-        day = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%d")
-        await Attendance(batch_id="B1", date=day, present_ids=[STUDENT],
-                         status="approved", approved=True).insert()
+    from app.db.models import BatchSeries
+    series = BatchSeries(title="Evening", frequency="weekly", start_date="", end_date="")
+    await series.insert()
+    today = datetime.now(enrol.IST).date()
+    for weeks in (-2, -1, 1, 2):
+        await Batch(teacher_id="T1", title="Evening", series_id=str(series.id), student_ids=[STUDENT],
+                    date=(today + timedelta(weeks=weeks)).isoformat()).insert()
 
     due = (await client.get("/api/v1/payments/monthly-due", headers=student)).json()["data"]
-    # Month 1 (overdue by now) was paid at checkout, so the fee owed is month 2,
-    # still ~20 days out.
+    # Nothing taken unpaid: the fee owed is the next cycle's, due the week after
+    # the last paid class and still outside the reminder window.
     assert due is not None
+    assert due["reason"] == "next_cycle"
     assert due["amount"] == cfg.monthly_fee
-    assert due["due_month"] == monthly.month_key(monthly.due_dates(
-        await Subscription.find_one(Subscription.student_id == STUDENT))[0])
+    assert due["due_date"][:10] == (today + timedelta(weeks=3)).isoformat()
     assert due["days_until"] > monthly.REMINDER_DAYS
     assert due["reminder_active"] is False
 

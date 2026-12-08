@@ -882,9 +882,12 @@ async def _fulfil(payment: Payment) -> None:
 
     # A monthly fee buys the next cycle of teacher-led classes. The student
     # already chose their weekly slot and had it approved, so the seat simply
-    # rolls forward — no fresh request, no second approval.
+    # rolls forward — no fresh request, no second approval — but only as far as
+    # the prepaid ledger has classes to spend: a fee settling classes already
+    # taken unpaid buys no new seats.
     if payment.kind == "monthly":
-        added = await batch_enrolment.extend(payment.student_id)
+        budget = await monthly.available_classes(payment.student_id)
+        added = await batch_enrolment.extend(payment.student_id, budget=budget)
         if added:
             total = sum(added.values())
             await notif.notify(
@@ -1110,6 +1113,42 @@ async def record_general_payment(student_id: str, amount: int, purpose: str, *,
     payment = Payment(
         student_id=student_id, kind="general", purpose=purpose, amount=amount,
         status=PaymentStatus.manually_approved, paid_at=utcnow(),
+        payment_mode=payment_mode, transaction_ref=transaction_ref, remarks=remarks,
+    )
+    await payment.insert()
+    await _fulfil(payment)
+    return payment
+
+
+async def record_monthly_payment(student_id: str, *, amount: int | None = None,
+                                 payment_mode: str = "manual",
+                                 transaction_ref: str | None = None,
+                                 remarks: str | None = None) -> Payment:
+    """Record a monthly fee collected outside the gateway (cash, UPI, bank) —
+    or waived — by admin. It counts in the prepaid class ledger exactly like a
+    gateway payment, so it is also how admin lets a student into a class
+    without the fee being charged: there is no other way onto a roster.
+
+    ``amount`` defaults to the plan's monthly fee; anything less (a discount, or
+    0 for a waiver) must carry a reason in ``remarks``. Settled on creation, so
+    the roll-forward onto the student's weekly class runs straight away."""
+    sub = await Subscription.find_one(Subscription.student_id == student_id,
+                                      Subscription.is_active == True)  # noqa: E712
+    if not sub:
+        raise NotFoundError("No active subscription for this student")
+    cfg = await PlanConfig.find_one(PlanConfig.plan == sub.plan)
+    if not cfg or cfg.monthly_fee <= 0:
+        raise ValidationAppError("This student's plan has no monthly fee")
+    amount = cfg.monthly_fee if amount is None else amount
+    if amount < 0:
+        raise ValidationAppError("Invalid amount")
+    if amount < cfg.monthly_fee and not (remarks or "").strip():
+        raise ValidationAppError("Give a reason when recording less than the monthly fee")
+    due = await monthly.payable(student_id)
+    due_month = due["due_month"] if due else monthly.month_key(datetime.now(timezone.utc))
+    payment = Payment(
+        student_id=student_id, kind="monthly", plan=sub.plan, amount=amount,
+        due_month=due_month, status=PaymentStatus.manually_approved, paid_at=utcnow(),
         payment_mode=payment_mode, transaction_ref=transaction_ref, remarks=remarks,
     )
     await payment.insert()

@@ -30,38 +30,45 @@ export interface AdminListBatch {
   class_sessions?: BatchSession[];
 }
 
-/** The student's next unpaid monthly fee, as `GET /payments/monthly-due` shapes it. */
+/** The monthly fee standing between a student and a new class, as the backend
+ *  `monthly.payable` shapes it. Present only when no prepaid class is left. */
 export interface FeeDue {
   due_date: string;
   amount: number;
   overdue: boolean;
   days_until: number;
+  /** unpaid = classes taken beyond what was paid; next_cycle = paid up, seats
+   *  run out on due_date; prepay = nothing left, a new class needs a fee first. */
+  reason?: 'unpaid' | 'next_cycle' | 'prepay';
 }
 
 /** What the student owes on their monthly fee, shown wherever admin decides a
  *  class join request — the decision should never be made blind to it. */
 export function FeeDueBadge({ fee }: { fee?: FeeDue | null }) {
-  if (!fee) return <span className="badge bg-green-100 text-green-700">No monthly fee due</span>;
+  if (!fee) return <span className="badge bg-green-100 text-green-700">Classes paid for</span>;
   return fee.overdue ? (
     <span className="badge bg-red-100 text-red-700">
       Monthly fee overdue · {rupees(fee.amount)} · was due {fmtDay(fee.due_date)}
     </span>
   ) : (
-    <span className="badge bg-amber-100 text-amber-700">
-      Next monthly fee {rupees(fee.amount)} · due {fmtDay(fee.due_date)}
+    <span className="badge bg-red-100 text-red-700">
+      No paid classes left · monthly fee {rupees(fee.amount)} not paid
     </span>
   );
 }
 
-/** Approving a student whose fee is overdue is allowed, but never by accident. */
+/** A seat must stand on a paid class, so the backend refuses to approve a
+ *  student with none left. Say so here instead of firing a request that fails. */
 export function confirmApproveJoin(name: string, fee?: FeeDue | null): boolean {
-  if (!fee?.overdue) return true;
-  return window.confirm(
-    `${name} has an unpaid monthly fee of ${rupees(fee.amount)}, due ${fmtDay(fee.due_date)}.
+  if (!fee) return true;
+  window.alert(
+    `${name} has no paid teacher-led classes left, so they can't be enrolled yet.
 
 `
-    + 'Approve this class request anyway?',
+    + `Ask them to pay the ${rupees(fee.amount)} monthly fee, or record it (cash, UPI or waived) `
+    + 'on their student profile under Course & access → Record monthly fee.',
   );
+  return false;
 }
 
 export interface PendingJoin {

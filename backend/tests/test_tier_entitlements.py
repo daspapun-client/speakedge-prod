@@ -14,6 +14,8 @@ from app.core.security import Role, hash_password
 from app.db.models import (
     Batch,
     CommunityProfile,
+    Payment,
+    PaymentStatus,
     Teacher,
     SpeakingTeam,
     Student,
@@ -141,6 +143,9 @@ async def test_silver_may_request_one_teacher_led_batch(client):
     data = (await client.get("/api/v1/teacher/browse-batches", headers=sh)).json()["data"]
     assert data["batch_limit"] == 1 and data["included"] is True
 
+    # Teacher-led classes are paid monthly in advance (payments/monthly.py).
+    await Payment(student_id="SPK-26-SILVER3", kind="monthly", plan="Silver", amount=34900,
+                  due_month="2026-11", status=PaymentStatus.paid).insert()
     r = await client.post(f"/api/v1/teacher/batches/{batch_id}/request-join", headers=sh)
     assert r.status_code == 200, r.text
     assert (await Batch.get(batch_id)).pending_ids == ["SPK-26-SILVER3"]

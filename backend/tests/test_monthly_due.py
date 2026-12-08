@@ -1,13 +1,25 @@
-"""Monthly fee due dates: owed only for months the student attended a class,
-and the /payments/monthly-due reminder that keeps firing until the fee is paid."""
+"""Monthly fees as a prepaid class ledger.
+
+One monthly fee buys one cycle of teacher-led classes (4 sittings per weekly
+class on the plan), paid in advance. Every sitting a student holds a seat on
+uses one. Reported bug: a student paid one fee, was approved for two courses,
+and was never asked to pay again — billing only counted classes whose
+attendance an admin had approved, and admin approvals lagged, so nothing was
+ever owed.
+"""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from app.db.models import Attendance, Notification, Payment, PaymentStatus, PlanConfig, Subscription, User
 from app.core.security import Role, hash_password
+from app.db.models import (
+    Attendance, Batch, BatchSeries, Notification, Payment, PaymentStatus, PlanConfig,
+    Subscription, User,
+)
 from app.modules.payments import monthly
+from app.modules.payments import service as pay
+from app.shared import batch_enrolment as enrol
 
 pytestmark = pytest.mark.asyncio
 
@@ -20,7 +32,8 @@ def _span(started: datetime, expires: datetime) -> SimpleNamespace:
 
 
 async def test_due_dates_clamp_to_short_months():
-    """A 31st start day lands on the last day of shorter months, then recovers."""
+    """The monthly *cycle* calendar (what a Pro downgrade waits for): a 31st
+    start day lands on the last day of shorter months, then recovers."""
     span = _span(datetime(2026, 1, 31, tzinfo=timezone.utc),
                  datetime(2026, 5, 31, tzinfo=timezone.utc))
     assert [d.date().isoformat() for d in monthly.due_dates(span)] == [
@@ -29,10 +42,15 @@ async def test_due_dates_clamp_to_short_months():
 
 
 async def test_no_dues_past_expiry():
-    # Expires before the first monthly fee would fall due.
     span = _span(datetime(2026, 1, 10, tzinfo=timezone.utc),
                  datetime(2026, 2, 5, tzinfo=timezone.utc))
     assert monthly.due_dates(span) == []
+
+
+# --- helpers ---------------------------------------------------------------
+
+def _day(offset: int) -> str:
+    return (datetime.now(enrol.IST).date() + timedelta(days=offset)).isoformat()
 
 
 async def _login(client) -> dict:
@@ -44,138 +62,218 @@ async def _login(client) -> dict:
     return {"Authorization": f"Bearer {r.json()['data']['access_token']}"}
 
 
-async def _subscribe(client, plan: str, started_at: datetime) -> Subscription:
+async def _subscribe(client, plan: str = "Silver", **kw) -> Subscription:
     await client.get("/api/v1/payments/plans")  # seeds PlanConfig
-    sub = Subscription(
-        student_id=STUDENT, plan=plan, started_at=started_at,
-        expires_at=started_at + timedelta(days=365), is_active=True,
-    )
+    now = datetime.now(timezone.utc)
+    sub = Subscription(student_id=STUDENT, plan=plan, started_at=now - timedelta(days=90),
+                       expires_at=now + timedelta(days=300), is_active=True, **kw)
     await sub.insert()
     return sub
 
 
-async def attend(days_ago: int, student_id: str = STUDENT, **kw) -> Attendance:
-    """The student marked present in a held class, approved by admin."""
-    day = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%d")
-    att = Attendance(batch_id="B1", teacher_id="T1", date=day, present_ids=[student_id],
-                     **({"status": "approved", "approved": True} | kw))
-    await att.insert()
-    return att
+async def _course(offsets: list[int], seated: list[int]) -> tuple[str, list[Batch]]:
+    """A weekly course with one sitting per offset (days from today); the
+    student holds a seat on the sittings whose offsets are in `seated`."""
+    series = BatchSeries(title="Evening Speaking", frequency="weekly", start_date="", end_date="")
+    await series.insert()
+    rows = []
+    for off in offsets:
+        b = Batch(series_id=str(series.id), teacher_id="T1", title="Evening Speaking",
+                  date=_day(off), student_ids=[STUDENT] if off in seated else [])
+        await b.insert()
+        rows.append(b)
+    return str(series.id), rows
+
+
+async def _paid_fees(n: int, plan: str = "Silver") -> None:
+    for i in range(n):
+        await Payment(student_id=STUDENT, kind="monthly", plan=plan, amount=34900,
+                      due_month=f"2026-{i + 1:02d}", status=PaymentStatus.paid).insert()
+
+
+async def _due(client, h) -> dict | None:
+    return (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"]
+
+
+# --- the ledger --------------------------------------------------------------
+
+async def test_the_reported_case_two_courses_on_one_fee(client):
+    """One fee paid, eight classes taken: the fee for classes 5-8 is owed, due
+    on class 5 — overdue, because that class has already happened."""
+    h = await _login(client)
+    await _subscribe(client)
+    await _paid_fees(1)
+    weeks = [-49, -42, -35, -28, -21, -14, -7, 7]
+    await _course(weeks, seated=weeks)
+
+    due = await _due(client, h)
+    assert due["reason"] == "unpaid"
+    assert due["due_date"][:10] == _day(-21)
+    assert due["overdue"] is True and due["reminder_active"] is True
+    assert (due["classes_taken"], due["classes_paid"]) == (8, 4)
+    cfg = await PlanConfig.find_one(PlanConfig.plan == "Silver")
+    assert due["amount"] == cfg.monthly_fee
+
+
+async def test_attendance_approval_has_no_say_in_what_is_owed(client):
+    """The old rule waited on admin approving attendance. A seat is a seat."""
+    h = await _login(client)
+    await _subscribe(client)
+    _, rows = await _course([-14, -7], seated=[-14, -7])
+    await Attendance(batch_id=str(rows[0].id), date=_day(-14), present_ids=[STUDENT],
+                     status="pending").insert()
+    assert (await _due(client, h))["reason"] == "unpaid"
 
 
 async def test_tribe_has_no_monthly_fee(client):
     h = await _login(client)
-    await _subscribe(client, "Tribe", datetime.now(timezone.utc) - timedelta(days=28))
-    await attend(27)
-    assert (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"] is None
+    await _subscribe(client, "Tribe")
+    await _course([-7], seated=[-7])
+    assert await _due(client, h) is None
 
 
-async def test_a_member_who_attends_no_class_owes_nothing(client):
-    """Holding the membership is not enough: no class attended, no fee — and a
-    class reported but not approved, rejected, or not held does not count."""
+async def test_a_member_holding_no_seat_owes_nothing(client):
     h = await _login(client)
-    await _subscribe(client, "Silver", datetime.now(timezone.utc) - timedelta(days=100))
-    assert (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"] is None
-
-    await attend(60, status="pending", approved=False)
-    await attend(50, status="rejected", approved=False)
-    await attend(40, class_held=False)
-    await Attendance(batch_id="B1", date="2026-01-01", absent_ids=[STUDENT],
-                     status="approved", approved=True).insert()
-    assert (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"] is None
+    await _subscribe(client)
+    await _course([-7, 7], seated=[])
+    assert await _due(client, h) is None
 
 
-async def test_only_months_with_attendance_are_owed():
-    """Attended in cycles 1 and 3, skipped cycle 2: months 1 and 3 are owed."""
-    started = datetime(2026, 1, 10, tzinfo=timezone.utc)
-    sub = SimpleNamespace(started_at=started, expires_at=datetime(2026, 12, 31, tzinfo=timezone.utc),
-                          billing_start_at=None)
-    attended = [datetime(2026, 1, 15, tzinfo=timezone.utc), datetime(2026, 1, 22, tzinfo=timezone.utc),
-                datetime(2026, 3, 20, tzinfo=timezone.utc)]
-    # Counted from the first class attended (15 Jan), not the purchase (10 Jan).
-    assert [d.date().isoformat() for d in monthly.owed_due_dates(sub, attended)] == [
-        "2026-02-15", "2026-04-15",
-    ]
-    assert monthly.owed_due_dates(sub, []) == []
-
-
-async def test_reminder_activates_three_days_before_due(client):
+async def test_a_class_called_off_or_not_held_uses_nothing(client):
+    """Archived *before* its date = cancelled; archived after = it ran (a
+    course deleted once over). A class the teacher reported not held is free."""
     h = await _login(client)
-    # Started 1 month - 2 days ago and attended since -> month 1 due in ~2 days.
-    await _subscribe(client, "Silver", datetime.now(timezone.utc) - timedelta(days=28))
-    await (await Subscription.find_one(Subscription.student_id == STUDENT)).set(
-        {"billing_start_at": datetime.now(timezone.utc) - timedelta(days=28)})
-    await attend(20)
+    await _subscribe(client)
+    await _paid_fees(1)
+    _, rows = await _course([-35, -28, -21, -14, -7], seated=[-35, -28, -21, -14, -7])
+    # Ran, then the course was deleted: still counts.
+    rows[0].is_archived, rows[0].archived_at = True, datetime.now(timezone.utc)
+    await rows[0].save()
+    # Called off ahead of time: does not.
+    rows[1].is_archived = True
+    rows[1].archived_at = datetime.now(timezone.utc) - timedelta(days=40)
+    await rows[1].save()
+    # Teacher reported it did not happen: does not.
+    await Attendance(batch_id=str(rows[2].id), date=_day(-21), class_held=False).insert()
 
-    due = (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"]
-    assert due is not None
-    cfg = await PlanConfig.find_one(PlanConfig.plan == "Silver")
-    assert due["amount"] == cfg.monthly_fee
-    assert 0 <= due["days_until"] <= monthly.REMINDER_DAYS
-    assert due["reminder_active"] is True
-    assert due["overdue"] is False
+    led = await monthly.ledger(STUDENT)
+    assert led["taken"] == [_day(-35), _day(-14), _day(-7)]
+    assert led["available"] == 1
+    assert await _due(client, h) is None
 
 
-async def test_due_is_outside_the_window_early_in_the_month(client):
+async def test_paid_up_and_still_seated_is_reminded_before_the_next_cycle(client):
+    """Four classes paid, four seats, more sittings on the course: the next
+    fee falls due on the first class the seats do not cover."""
     h = await _login(client)
-    await _subscribe(client, "Silver", datetime.now(timezone.utc) - timedelta(days=5))
-    await attend(5)
+    await _subscribe(client)
+    await _paid_fees(1)
+    await _course([-14, -7, 1, 2, 9], seated=[-14, -7, 1, 2])
 
-    due = (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"]
-    assert due["reminder_active"] is False, "should not nag ~25 days out"
+    due = await _due(client, h)
+    assert due["reason"] == "next_cycle"
+    assert due["due_date"][:10] == _day(9)
+    assert due["overdue"] is False and due["reminder_active"] is False
+
+    # Further out than REMINDER_DAYS it does not nag; inside it, it does.
+    await Batch.find(Batch.date == _day(9)).update({"$set": {"date": _day(3)}})
+    assert (await _due(client, h))["reminder_active"] is True
 
 
-async def test_overdue_month_keeps_being_returned_then_clears_when_paid(client):
+async def test_a_skipped_month_is_never_billed(client):
+    """Paid up, and the last seat is in the past: they lapsed. Nothing is owed
+    until they take a class again."""
     h = await _login(client)
-    await _subscribe(client, "Silver", datetime.now(timezone.utc) - timedelta(days=40))
-    await attend(40)  # month 1, now overdue
-    await attend(2)   # month 2, still running
+    await _subscribe(client)
+    await _paid_fees(1)
+    await _course([-28, -21, -14, -7, 7], seated=[-28, -21, -14, -7])
+    assert await _due(client, h) is None
 
-    due = (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"]
-    assert due["overdue"] is True and due["reminder_active"] is True
-    first_month = due["due_month"]
 
-    # An unpaid order does not settle the month.
+async def test_first_month_bought_at_checkout_counts_as_a_fee(client):
+    h = await _login(client)
+    await _subscribe(client, first_month_included=True)
+    await _course([-14, -7, 7, 14], seated=[-14, -7, 7, 14])
+    assert await monthly.available_classes(STUDENT) == 0
+    # Paid up; with no later sitting generated yet, the next cycle is a week on.
+    due = await _due(client, h)
+    assert due["reason"] == "next_cycle" and due["due_date"][:10] == _day(21)
+
+
+async def test_paying_the_owed_fee_clears_it(client):
+    h = await _login(client)
+    await _subscribe(client)
+    await _course([-35, -28, -21, -14], seated=[-35, -28, -21, -14])
+    first = await _due(client, h)
+    assert first["overdue"] is True
+
+    # An abandoned checkout settles nothing.
     r = await client.post("/api/v1/payments/monthly-order", headers=h)
     assert r.status_code == 200, r.text
-    assert r.json()["data"]["due_month"] == first_month
-    still = (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"]
-    assert still["due_month"] == first_month
+    assert (await _due(client, h))["due_date"] == first["due_date"]
 
-    # Once the payment is marked paid, the reminder rolls to the next month.
     payment = await Payment.find_one(Payment.student_id == STUDENT, Payment.kind == "monthly")
     payment.status = PaymentStatus.paid
     await payment.save()
-
-    nxt = (await client.get("/api/v1/payments/monthly-due", headers=h)).json()["data"]
-    assert nxt["due_month"] != first_month
-    assert nxt["reminder_active"] is False
+    assert await _due(client, h) is None
 
 
-async def test_reminders_already_sent_for_unattended_months_are_withdrawn(client):
-    """What existing members see after the deploy: the reminder a non-attending
-    member got under the old rule leaves their bell; a real one stays."""
-    from app.shared.scheduler import retrofit_attendance_billing, send_monthly_payment_reminders
+async def test_a_fee_settling_unpaid_classes_buys_no_new_seats(client):
+    """Paying against classes already taken must close the gap, not seat the
+    student in yet more classes nobody paid for."""
+    await _subscribe(client)
+    weeks = [-49, -42, -35, -28, -21, -14, -7, 7, 14, 21, 28]
+    series_id, _ = await _course(weeks, seated=[-49, -42, -35, -28, -21, -14, -7, 7])
 
+    payment = Payment(student_id=STUDENT, kind="monthly", amount=34900,
+                      status=PaymentStatus.paid, plan="Silver", due_month="2026-11")
+    await payment.insert()
+    await pay._fulfil(payment)
+    assert len([d for d in await _seats(series_id) if d > _day(0)]) == 1
+
+    # The second fee clears the ledger; only a fee beyond that buys seats, and
+    # then the course rolls forward as usual.
+    for month in ("2026-12", "2027-01"):
+        nxt = Payment(student_id=STUDENT, kind="monthly", amount=34900,
+                      status=PaymentStatus.paid, plan="Silver", due_month=month)
+        await nxt.insert()
+        await pay._fulfil(nxt)
+        upcoming = [d for d in await _seats(series_id) if d > _day(0)]
+        assert len(upcoming) == (1 if month == "2026-12" else 4)
+
+
+async def _seats(series_id: str) -> list[str]:
+    return sorted(enrol.session_date(b) for b in await enrol.sessions(series_id)
+                  if STUDENT in b.student_ids)
+
+
+async def test_nothing_left_means_the_fee_is_paid_before_joining(client):
+    """No prepaid class left: no pop-up (they owe nothing yet), but the
+    monthly-order endpoint takes the fee in advance so they can join."""
     h = await _login(client)
-    sub = await _subscribe(client, "Silver", datetime.now(timezone.utc) - timedelta(days=40))
-    stale_month = monthly.month_key(monthly.due_dates(sub)[0])
-    sub.monthly_reminders_sent = [stale_month]
-    await sub.save()
-    await Notification(recipient=STUDENT, title="Monthly payment overdue",
-                       body="old reminder", kind="payment").insert()
-    await Notification(recipient=STUDENT, title="Welcome", body="hi").insert()
+    await _subscribe(client)
+    assert await _due(client, h) is None
+    owed = await monthly.payable(STUDENT)
+    assert owed["reason"] == "prepay" and owed["overdue"] is False
 
-    await retrofit_attendance_billing()
-    await retrofit_attendance_billing()
-    bell = (await client.get("/api/v1/notifications/my", headers=h)).json()["data"]
-    titles = [n["title"] for n in bell]
-    assert titles == ["Welcome"]
-    assert (await Subscription.get(sub.id)).monthly_reminders_sent == []
+    r = await client.post("/api/v1/payments/monthly-order", headers=h)
+    assert r.status_code == 200, r.text
+    payment = await Payment.find_one(Payment.student_id == STUDENT, Payment.kind == "monthly")
+    payment.status = PaymentStatus.paid
+    await payment.save()
+    assert await monthly.payable(STUDENT) is None
+    assert await monthly.available_classes(STUDENT) == 4
 
-    # A member who did attend keeps their reminder.
-    await attend(39)
+
+async def test_reminder_is_sent_once_per_fee(client):
+    from app.shared.scheduler import send_monthly_payment_reminders
+
+    await _login(client)
+    await _subscribe(client)
+    await _course([-14, -7], seated=[-14, -7])
     await send_monthly_payment_reminders()
-    await retrofit_attendance_billing()
-    assert await Notification.find({"recipient": STUDENT, "is_archived": False,
-                                    "title": "Monthly payment overdue"}).count() == 1
+    await send_monthly_payment_reminders()
+    sent = await Notification.find({"recipient": STUDENT,
+                                    "title": "Monthly payment overdue"}).to_list()
+    assert len(sent) == 1
+    assert "2 class(es) beyond what is paid for" in sent[0].body

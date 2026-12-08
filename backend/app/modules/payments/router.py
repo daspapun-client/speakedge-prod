@@ -235,6 +235,32 @@ class GeneralPaymentBody(BaseModel):
     remarks: str | None = None
 
 
+class MonthlyRecordBody(BaseModel):
+    amount: int | None = None   # paise; defaults to the plan's monthly fee, 0 = waived
+    payment_mode: str = "manual"
+    transaction_ref: str | None = None
+    remarks: str | None = None  # required when amount is below the monthly fee
+
+
+@router.post("/admin/monthly/{student_id}")
+async def record_monthly(student_id: str, body: MonthlyRecordBody,
+                         admin: CurrentUser = Depends(require_admin)):
+    """Record (or waive) a student's monthly fee collected outside the gateway.
+    It buys their next cycle of teacher-led classes like any monthly payment."""
+    payment = await service.record_monthly_payment(
+        student_id, amount=body.amount, payment_mode=body.payment_mode,
+        transaction_ref=body.transaction_ref, remarks=body.remarks,
+    )
+    await log_activity(admin.subject, "payment.monthly_recorded", role=admin.role.value,
+                       target_type="student", target_id=student_id,
+                       meta={"amount": payment.amount, "due_month": payment.due_month,
+                             "payment_mode": payment.payment_mode, "remarks": payment.remarks})
+    return ok({"id": str(payment.id), "amount": payment.amount, "due_month": payment.due_month,
+               "invoice_no": payment.invoice_no,
+               "classes_available": await monthly.available_classes(student_id)},
+              "Monthly fee recorded")
+
+
 @router.get("/admin/general/purposes")
 async def general_purposes(_admin: CurrentUser = Depends(require_admin)):
     """Suggested payment purposes; admin may also type their own."""
@@ -374,17 +400,19 @@ async def payment_invoice(payment_id: str, user: CurrentUser = Depends(require_s
 
 @router.get("/monthly-due")
 async def monthly_due(user: CurrentUser = Depends(require_student)):
-    """Next unpaid monthly fee for the student, or null when nothing is owed.
+    """Next monthly fee the student owes, or null when nothing is owed.
 
     Drives the payment reminder pop-up: it stays returned (and `overdue` flips
-    true) until a matching `kind="monthly"` payment is confirmed."""
+    true) until a `kind="monthly"` payment covering it is confirmed. See the
+    prepaid class ledger in payments/monthly.py."""
     return ok(await monthly.next_due(user.subject))
 
 
 @router.post("/monthly-order", dependencies=[Depends(_limit)])
 async def create_monthly_order(user: CurrentUser = Depends(require_student)):
-    """Start a gateway order for the student's next monthly fee."""
-    due = await monthly.next_due(user.subject)
+    """Start a gateway order for the student's next monthly fee — one owed, or
+    the advance fee that buys their next cycle of classes when none is left."""
+    due = await monthly.payable(user.subject)
     if not due:
         raise ValidationAppError("No monthly fee is currently due")
     # A monthly fee is a continuation of a membership whose Terms were accepted
@@ -400,15 +428,14 @@ async def create_monthly_order(user: CurrentUser = Depends(require_student)):
 
 
 class ClassStartBody(BaseModel):
-    # "YYYY-MM-DD". Null clears it and the schedule counts from the first
-    # class attended.
+    # "YYYY-MM-DD". Null clears it and the cycle counts from the membership start.
     class_start_date: str | None = None
 
 
 @router.get("/admin/class-start/{student_id}")
 async def get_class_start(student_id: str, _admin: CurrentUser = Depends(require_admin)):
-    """The student's monthly-billing anchor plus the date we'd suggest for it —
-    their earliest scheduled teacher-led class."""
+    """The student's monthly-cycle anchor plus the date we'd suggest for it —
+    their earliest scheduled teacher-led class — and their prepaid class ledger."""
     sub = await Subscription.find_one(
         Subscription.student_id == student_id,
         Subscription.is_active == True,  # noqa: E712
@@ -416,8 +443,8 @@ async def get_class_start(student_id: str, _admin: CurrentUser = Depends(require
     if not sub:
         raise NotFoundError("No active subscription for this student")
     suggested = await monthly.suggest_class_start(student_id)
-    attended = await monthly.attended_dates(student_id)
-    anchor = sub.billing_start_at or (attended[0] if attended else None)
+    led = await monthly.ledger(student_id)
+    due = await monthly.next_due(student_id)
     return ok({
         "student_id": student_id,
         "subscription_id": str(sub.id),
@@ -426,19 +453,21 @@ async def get_class_start(student_id: str, _admin: CurrentUser = Depends(require
         "expires_at": sub.expires_at.isoformat(),
         "class_start_date": sub.billing_start_at.isoformat() if sub.billing_start_at else None,
         "suggested_class_start_date": suggested.isoformat() if suggested else None,
-        # None until the student attends a class — nothing is billed before that.
-        "effective_anchor": monthly.as_utc(anchor).isoformat() if anchor else None,
-        "classes_attended": len(attended),
-        "due_dates": [d.isoformat() for d in monthly.owed_due_dates(sub, attended)],
+        # The prepaid ledger: classes the student holds/held seats on against
+        # what their monthly fees paid for (None when the plan has no fee).
+        "classes_taken": len(led["taken"]) if led else 0,
+        "classes_paid": led["paid_classes"] if led else 0,
+        "classes_available": led["available"] if led else None,
+        "next_due": due,
     })
 
 
 @router.post("/admin/class-start/{student_id}")
 async def set_class_start(student_id: str, body: ClassStartBody,
                           admin: CurrentUser = Depends(require_admin)):
-    """Set the date the student's monthly fee is counted from — their first
-    teacher-led scheduled class. Month 1 then falls due one calendar month
-    after this date, and monthly from there."""
+    """Set the date the student's monthly cycle counts from — their first
+    teacher-led class. It only anchors the cycle calendar (when a Pro downgrade
+    takes effect); what the student owes comes from the prepaid class ledger."""
     sub = await Subscription.find_one(
         Subscription.student_id == student_id,
         Subscription.is_active == True,  # noqa: E712
@@ -449,22 +478,15 @@ async def set_class_start(student_id: str, body: ClassStartBody,
     sub.billing_start_at = monthly.parse_class_start(body.class_start_date)
     if sub.billing_start_at and sub.billing_start_at > monthly.as_utc(sub.expires_at):
         raise ValidationAppError("The class start date is after the subscription expires")
-    # Past reminders were keyed to the old schedule; re-arm them so the student
-    # is reminded against the new due months.
-    sub.monthly_reminders_sent = []
     sub.touch()
     await sub.save()
 
     await log_activity(admin.subject, "payment.class_start", role=admin.role.value,
                        target_type="student", target_id=student_id,
                        meta={"class_start_date": body.class_start_date})
-    attended = await monthly.attended_dates(student_id)
     return ok(
-        {"class_start_date": sub.billing_start_at.isoformat() if sub.billing_start_at else None,
-         "due_dates": [d.isoformat() for d in monthly.owed_due_dates(sub, attended)]},
-        "Class start date saved — monthly fees are counted from this date, for months attended"
-        if sub.billing_start_at else
-        "Class start date cleared — monthly fees count from the first class attended",
+        {"class_start_date": sub.billing_start_at.isoformat() if sub.billing_start_at else None},
+        "Class start date saved" if sub.billing_start_at else "Class start date cleared",
     )
 
 

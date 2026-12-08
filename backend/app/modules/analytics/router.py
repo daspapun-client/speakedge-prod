@@ -79,7 +79,9 @@ async def summary(admin: CurrentUser = Depends(require_admin)):
         "community": {"total": community_total, "verified": community_verified,
                       "self_declared": community_total - community_verified,
                       "teams": teams, "friend_requests": friend_requests},
-        "teachers": await Teacher.find(Teacher.status == "approved").count(),
+        "teachers": await Teacher.find(
+            Teacher.status == "approved", Teacher.is_archived == False  # noqa: E712
+        ).count(),
         "partners": {"approved": await Partner.find(Partner.status == "approved").count(),
                      "approved_sales_reports": partner_sales},
     })

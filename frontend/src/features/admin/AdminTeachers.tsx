@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Ban, Eye, Pencil, ShieldCheck, Star } from 'lucide-react';
+import { Ban, Eye, Pencil, ShieldCheck, Star, Trash2 } from 'lucide-react';
 import { api, unwrap } from '@/lib/api';
 import { AdminStudentLink, Column, DataTable, Modal, PageHeader, Paginator, PhoneLink, RowAction, RowActionDivider, RowActions, StatCard, StatusBadge, StudentAvatar, TableFilter, TeacherSelect, downloadExport, fmtDate, rupees } from './_shared';
 
@@ -111,6 +111,15 @@ function ApplicationsTab() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['admin-teachers'] }),
   });
 
+  const remove = useMutation({
+    mutationFn: (id: string) => unwrap(api.delete(`/teacher/${id}`)),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['admin-teachers'] });
+      qc.invalidateQueries({ queryKey: ['approved-teachers'] });
+    },
+    onError: (e: Error) => window.alert(e.message),
+  });
+
   const { data, isLoading, refetch } = useQuery({
     queryKey: ['admin-teachers', status, q, page],
     queryFn: () =>
@@ -142,7 +151,16 @@ function ApplicationsTab() {
       header: 'Login',
       sort: (t) => (t.login_is_active ? 1 : 0),
       cell: (t) => {
-        if (t.status !== 'approved' || !t.username) return <span className="text-slate-400">—</span>;
+        if (t.status !== 'approved') return <span className="text-slate-400">—</span>;
+        // A missing login is not a block: the teacher cannot see any class
+        // assigned to them, so flag it loudly rather than as "Blocked".
+        if (!t.username || t.login_is_active == null) {
+          return (
+            <span className="badge bg-amber-100 text-amber-800" title="This teacher has no working login and cannot see their classes. Edit the teacher and set their login username.">
+              No login — fix
+            </span>
+          );
+        }
         return t.login_is_active
           ? <span className="badge bg-green-100 text-green-700">Active</span>
           : <span className="badge bg-red-100 text-red-700">Blocked</span>;
@@ -191,6 +209,18 @@ function ApplicationsTab() {
                 )}
               </>
             )}
+            <RowActionDivider />
+            <RowAction
+              icon={Trash2}
+              label="Delete teacher"
+              variant="danger"
+              disabled={remove.isPending}
+              onClick={() => {
+                if (window.confirm(
+                  `Delete ${t.name}? They leave the teacher list and the public directory, and their login is turned off. Classes, attendance and pay records stay as they are.`,
+                )) remove.mutate(t.id);
+              }}
+            />
           </RowActions>
         );
       },

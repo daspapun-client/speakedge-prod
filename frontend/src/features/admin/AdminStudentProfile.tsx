@@ -221,17 +221,19 @@ function ConsentPill({ label, ok }: { label: string; ok?: boolean }) {
 interface ClassStart {
   class_start_date: string | null;
   suggested_class_start_date: string | null;
-  effective_anchor: string | null;
-  classes_attended: number;
   started_at: string;
-  due_dates: string[];
+  /** Prepaid class ledger: seats taken vs classes the monthly fees paid for. */
+  classes_taken: number;
+  classes_paid: number;
+  classes_available: number | null;
+  next_due: { due_date: string; amount: number; overdue: boolean } | null;
 }
 
 const dateInput = (iso: string | null | undefined) => (iso ? iso.slice(0, 10) : '');
 
 /**
- * Course type, the two access locks, and the date the monthly fee is counted
- * from. All three are admin-only decisions that the student cannot change.
+ * Course type, the two access locks, and the monthly-fee ledger + cycle date.
+ * Admin-only: the student cannot change any of them.
  */
 function CourseAndAccessSection({ student, onChanged }: { student: StudentDetail; onChanged: () => void }) {
   const [reason, setReason] = useState(student.access_lock_reason ?? '');
@@ -279,6 +281,26 @@ function CourseAndAccessSection({ student, onChanged }: { student: StudentDetail
         class_start_date: classStart || null,
       })),
     onSuccess: () => { setErr(''); setMsg('Class start date saved.'); onChanged(); },
+    onError: (e: Error) => { setMsg(''); setErr(e.message); },
+  });
+
+  const qc = useQueryClient();
+  const [fee, setFee] = useState({ amount: '', mode: 'cash', ref: '', remarks: '' });
+  const recordFee = useMutation({
+    mutationFn: () =>
+      unwrap(api.post(`/payments/admin/monthly/${student.student_id}`, {
+        amount: fee.amount === '' ? null : Math.round(Number(fee.amount) * 100),
+        payment_mode: fee.mode,
+        transaction_ref: fee.ref.trim() || null,
+        remarks: fee.remarks.trim() || null,
+      })),
+    onSuccess: () => {
+      setErr('');
+      setMsg('Monthly fee recorded — their weekly class seat continues.');
+      setFee({ amount: '', mode: 'cash', ref: '', remarks: '' });
+      qc.invalidateQueries({ queryKey: ['admin-class-start', student.student_id] });
+      onChanged();
+    },
     onError: (e: Error) => { setMsg(''); setErr(e.message); },
   });
 
@@ -352,12 +374,12 @@ function CourseAndAccessSection({ student, onChanged }: { student: StudentDetail
 
         <div className="lg:col-span-2 border-t border-slate-100 pt-5">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
-            Monthly fee — class start date
+            Monthly fee — prepaid classes
           </h3>
           <p className="mt-1 text-sm text-slate-500">
-            The monthly fee is charged only for months the student attends: a month is owed when an
-            approved class attendance marks them present in it. The first month falls due one
-            calendar month after this date. Leave it empty to count from the first class attended.
+            Teacher-led classes are paid monthly in advance: each monthly fee buys the next 4 classes
+            of each weekly class on the plan, and every class the student holds a seat in uses one.
+            The class start date below only sets the monthly cycle a Pro downgrade waits for.
           </p>
           {!billing ? (
             <p className="mt-3 text-sm text-slate-500">No active subscription — nothing to bill yet.</p>
@@ -392,20 +414,54 @@ function CourseAndAccessSection({ student, onChanged }: { student: StudentDetail
                 </button>
               </div>
               <p className="mt-3 text-sm text-slate-500">
-                {billing.effective_anchor ? (
-                  <>
-                    Counting from <span className="font-semibold">{fmtDate(billing.effective_anchor)}</span>
-                    {billing.class_start_date ? ' (class start date)' : ' (first class attended)'} ·{' '}
-                    {billing.classes_attended} class{billing.classes_attended === 1 ? '' : 'es'} attended.
-                  </>
+                {billing.classes_available === null ? (
+                  <>This plan has no monthly fee.</>
                 ) : (
-                  <>No class attended yet — no monthly fee is due.</>
-                )}
-                {billing.due_dates.length > 0 && (
-                  <> Next due dates: {billing.due_dates.slice(0, 3).map((d) => fmtDate(d)).join(', ')}
-                    {billing.due_dates.length > 3 ? '…' : ''}</>
+                  <>
+                    {billing.classes_taken} teacher-led class{billing.classes_taken === 1 ? '' : 'es'} taken ·{' '}
+                    {billing.classes_paid} paid for ·{' '}
+                    <span className={billing.classes_available < 0 ? 'font-semibold text-red-600' : 'font-semibold'}>
+                      {billing.classes_available < 0
+                        ? `${-billing.classes_available} taken unpaid`
+                        : `${billing.classes_available} prepaid left`}
+                    </span>.
+                    {billing.next_due && (
+                      <> Monthly fee ₹{(billing.next_due.amount / 100).toLocaleString('en-IN')}{' '}
+                        {billing.next_due.overdue ? 'overdue since' : 'due'} {fmtDate(billing.next_due.due_date)}.</>
+                    )}
+                  </>
                 )}
               </p>
+              {billing.classes_available !== null && (
+                <div className="mt-4 rounded-lg border border-slate-200 p-3">
+                  <p className="text-sm font-semibold text-slate-700">Record monthly fee</p>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    For a fee collected outside the gateway (cash, UPI, bank), or waived. It buys
+                    the student's next 4 classes exactly like an online payment — and it is the only
+                    way to let them into a class without paying online. Leave the amount empty for
+                    the plan's monthly fee; anything less needs a reason.
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-end gap-2">
+                    <input className="input w-28" type="number" min={0} placeholder="₹ amount"
+                      value={fee.amount} onChange={(e) => setFee({ ...fee, amount: e.target.value })} />
+                    <select className="input w-32" value={fee.mode}
+                      onChange={(e) => setFee({ ...fee, mode: e.target.value })}>
+                      <option value="cash">Cash</option>
+                      <option value="upi">UPI</option>
+                      <option value="bank_transfer">Bank transfer</option>
+                      <option value="waived">Waived</option>
+                    </select>
+                    <input className="input w-40" placeholder="Reference (optional)"
+                      value={fee.ref} onChange={(e) => setFee({ ...fee, ref: e.target.value })} />
+                    <input className="input flex-1 min-w-[10rem]" placeholder="Remarks / reason"
+                      value={fee.remarks} onChange={(e) => setFee({ ...fee, remarks: e.target.value })} />
+                    <button type="button" className="btn-primary" disabled={recordFee.isPending}
+                      onClick={() => recordFee.mutate()}>
+                      {recordFee.isPending ? 'Recording…' : 'Record'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>

@@ -419,6 +419,8 @@ export interface StudentEnrolledBatch extends BatchScheduleFields {
   teacher_name?: string | null;
   meeting_active: boolean;
   meeting_url?: string | null;
+  /** false = the teacher has not set a meeting room yet (absent = unknown). */
+  has_meeting_link?: boolean;
   member_count?: number;
   attendance_submitted_dates?: string[];
 }
@@ -751,7 +753,11 @@ export function StudentEnrolledBatchCard({ batch }: { batch: StudentEnrolledBatc
                       {live && !locked ? 'Session is live' : locked ? 'Class finished' : 'Opens at class time'}
                     </p>
                     <p className="mt-0.5 text-xs text-slate-500">
-                      {live && !locked ? 'Join your instructor now' : 'Meet link activates during your slot'}
+                      {live && !locked
+                        ? 'Join your instructor now'
+                        : !locked && batch.has_meeting_link === false
+                          ? 'Your teacher has not shared the meeting link yet'
+                          : 'Meet link activates during your slot'}
                     </p>
                   </div>
                   {live && batch.meeting_url && !locked ? (
